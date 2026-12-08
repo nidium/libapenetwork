@@ -18,6 +18,10 @@
         'target_conditions': [
             ['_type=="static_library"', {
                 'standalone_static_library': 1, # disable thin archive
+                'xcode_settings': {
+                    # gyp would give the linker flags to libtool
+                    'OTHER_LDFLAGS=': [],
+                },
             }],
         ],
         'msvs_configuration_platform': 'x64',
@@ -30,24 +34,17 @@
         },
         'xcode_settings': {
             "OTHER_LDFLAGS": [
-                '-stdlib=libc++',
-                '-L<(libapenetwork_output_third_party_path)',
-                '-F<(libapenetwork_output_third_party_path)',
+                '-L<(libapenetwork_abs_third_party_path)',
             ],
             "SYMROOT": "<(libapenetwork_output_path)",
             'OTHER_CPLUSPLUSFLAGS': [ 
                 '-std=c++11',
-                '-stdlib=libc++'
             ],
             'ARCHS': [
-                'x86_64',
+                '<(mac_arch)',
             ],
-            'MACOSX_DEPLOYMENT_TARGET': [
-                '<(mac_deployment_target)'
-            ],
-            'SDKROOT': [
-                'macosx<(mac_sdk_version)'
-            ],
+            'MACOSX_DEPLOYMENT_TARGET': '<(mac_deployment_target)',
+            'SDKROOT': 'macosx<(mac_sdk_version)',
         },
         'configurations': {
             'Debug': {

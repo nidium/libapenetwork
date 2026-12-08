@@ -4,6 +4,9 @@
 
 {
     'variables' : {
+        # Absolute path, for the flags that gyp doesn't relativize (-L, -include, ...)
+        'libapenetwork_abs_third_party_path': '<!(cd <(DEPTH) && pwd -P)/build/third-party',
+
         'libapenetwork_output_path': '<(DEPTH)/build/',
 
         # Hack to workaround two gyp issues : 
@@ -15,14 +18,15 @@
         'variables': {
             'third_party%': 'third-party',
             'libapenetwork_output_third_party_path': '<(libapenetwork_output_path)/third-party/',
-            'libapenetwork_tests_output_path': '<(libapenetwork_output_path)/tests/',
+            'libapenetwork_tests_output_path': '<!(cd <(DEPTH) && pwd -P)/build/tests/',
         },
         'third_party_path': '<(DEPTH)/<(third_party)',
         'libapenetwork_tests_output_path': '<(libapenetwork_tests_output_path)',
         'libapenetwork_output_third_party_path': '<(libapenetwork_output_third_party_path)',
 
         'target_os%': '<(OS)',
-        'mac_deployment_target': '10.7',
+        'mac_deployment_target': '11.0',
+        'mac_arch%': '<!(uname -m)',
         'mac_sdk_version%': '10.11',
 
         'asan%': 0,

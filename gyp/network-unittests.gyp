@@ -43,16 +43,6 @@
         'conditions': [
             ['OS=="mac"', {
                 'product_dir': '<(libapenetwork_tests_output_path)',
-                "xcode_settings": {
-                    'OTHER_LDFLAGS!': [
-                        '../build/third-party/libssl.a',
-                        '../build/third-party/libcrypto.a',
-                    ],
-                    'OTHER_LDFLAGS': [
-                        '<(DEPTH)/build/third-party/libssl.a',
-                        '<(DEPTH)/build/third-party/libcrypto.a',
-                    ],
-                },
             }, {
                 'product_dir': '../build/tests/',
             }]

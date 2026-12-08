@@ -52,18 +52,14 @@
                 ['target_os=="mac"', {
                     "link_settings": {
                         'libraries': [
-                            'libcares.a',
-                            'libz.a'
+                            '-lcares',
+                            '-lresolv', # c-ares
+                            '-lz',
+                            # Use the absolute path, so clang can't pick
+                            # libssl from somewhere else
+                            '<(libapenetwork_abs_third_party_path)/libssl.a',
+                            '<(libapenetwork_abs_third_party_path)/libcrypto.a',
                         ]
-                    },
-                    # clang will link with libssl from Xcode. But GYP does not
-                    # support providing paths in link_settings/librairies, so we
-                    # need provide libssl and libcrypto link option trough LDFLAGS
-                    "xcode_settings": {
-                        'OTHER_LDFLAGS': [
-                            '../build/third-party/libssl.a',
-                            '../build/third-party/libcrypto.a',
-                        ],
                     },
                 }],
                 ['target_os=="win"', {
