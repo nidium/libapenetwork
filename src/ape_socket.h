@@ -199,9 +199,10 @@ struct _ape_socket
     struct
     {
         struct _ape_ssl *ssl;
-        char *hostname; /* client only, sent to the server (SNI) */
+        char *hostname; /* client only, see ape_ssl_setup_client() */
         int need_write;
         uint8_t issecure;
+        uint8_t verify; /* client only, 1 by default */
     } SSL;
 
     uint16_t remote_port;
@@ -229,6 +230,19 @@ typedef struct _ape_socket_packet
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/*
+    Verify the certificate of the server, for the secure sockets of clients. Enabled by
+    default. Must be called before APE_socket_connect()
+*/
+void APE_socket_set_verify(ape_socket *socket, int verify);
+
+/*
+    Why the certificate of the server has been refused, or NULL. Can be used until the
+    end of the on_disconnect callback
+*/
+const char *APE_socket_get_verify_error(ape_socket *socket);
+
 
 ape_socket *APE_socket_new(uint8_t pt, int from, ape_global *ape);
 

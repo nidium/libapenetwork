@@ -178,6 +178,7 @@ ape_socket *APE_socket_new(uint8_t pt, int from, ape_global *ape)
     ret->SSL.issecure   = (pt == APE_SOCKET_PT_SSL);
     ret->SSL.need_write = 0;
     ret->SSL.hostname   = NULL;
+    ret->SSL.verify     = 1;
 
     buffer_init(&ret->data_in);
     ape_init_job_list(&ret->jobs, 2);
@@ -1190,6 +1191,17 @@ static int ape_socket_queue_buffer(ape_socket *socket, buffer *b)
 }
 #endif
 
+void APE_socket_set_verify(ape_socket *socket, int verify)
+{
+    socket->SSL.verify = (verify != 0);
+}
+
+const char *APE_socket_get_verify_error(ape_socket *socket)
+{
+    return APE_SOCKET_ISSECURE(socket)
+               ? ape_ssl_get_verify_error(socket->SSL.ssl) : NULL;
+}
+
 int ape_socket_connected(void *arg)
 {
     ape_socket *socket = (ape_socket *)arg;
@@ -1197,7 +1209,12 @@ int ape_socket_connected(void *arg)
     if (APE_SOCKET_ISSECURE(socket)) {
         socket->SSL.ssl
             = ape_ssl_init_con(socket->ape->ssl_global_ctx, socket->s.fd, 0);
-        ape_ssl_set_hostname(socket->SSL.ssl, socket->SSL.hostname);
+
+        if (!ape_ssl_setup_client(socket->SSL.ssl, socket->SSL.hostname,
+                                  socket->SSL.verify)) {
+            ape_socket_destroy(socket);
+            return 0;
+        }
     }
 
     if (socket->callbacks.on_connected != NULL) {
