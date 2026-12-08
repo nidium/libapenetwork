@@ -43,7 +43,16 @@ struct _ape_timer_async_t {
 };
 
 #if defined(__APPLE__)
-#include <mach/mach_time.h>
+#include <time.h>
+
+static __inline uint64_t monotonic_time_ns()
+{
+    /*
+        mach_absolute_time() converted to nanoseconds. Its unit isn't always
+        the nanosecond : it's ~41.67ns on Apple Silicon.
+    */
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
 #else
 #include <time.h>
 
@@ -109,7 +118,7 @@ int clock_gettime(int X, struct timeval *tv)
     tv->tv_usec = t.QuadPart % 1000000;
     return (0);
 }
-static __inline uint64_t mach_absolute_time()
+static __inline uint64_t monotonic_time_ns()
 {
     struct timeval t;
     clock_gettime(0, &t);
@@ -117,7 +126,7 @@ static __inline uint64_t mach_absolute_time()
     return ((uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_usec) * 1000;
 }
 #else // !__WIN32
-static __inline uint64_t mach_absolute_time()
+static __inline uint64_t monotonic_time_ns()
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -145,7 +154,7 @@ int ape_timers_process(ape_global *ape_ctx)
             continue;
         }
 
-        if ((start = mach_absolute_time()) >= cur->schedule - 150000) {
+        if ((start = monotonic_time_ns()) >= cur->schedule - 150000) {
             uint64_t ret;
             unsigned int duration;
 
@@ -163,7 +172,7 @@ int ape_timers_process(ape_global *ape_ctx)
                 cur->schedule    = start + cur->ticks_needs;
             }
 
-            lastsample = mach_absolute_time();
+            lastsample = monotonic_time_ns();
             duration   = lastsample - start;
 
             if (cur->stats.max < duration / 1000000) {
@@ -190,7 +199,7 @@ int ape_timers_process(ape_global *ape_ctx)
     }
 
     if (lastsample == 0) {
-        lastsample = mach_absolute_time();
+        lastsample = monotonic_time_ns();
     }
 
     // APE_DEBUG("libapenetwork", "[Timers] Next timer in : %lld or %d\n", inums-lastsample,  ape_max(1,
@@ -411,7 +420,7 @@ ape_timer_t *APE_timer_create(ape_global *ape_ctx, int ms,
     timers->last_identifier++;
     timer->callback    = cb;
     timer->ticks_needs = (uint64_t)ms * 1000000LL;
-    timer->schedule    = mach_absolute_time() + timer->ticks_needs;
+    timer->schedule    = monotonic_time_ns() + timer->ticks_needs;
     timer->arg         = arg;
     timer->flags       = APE_TIMER_IS_PROTECTED;
     timer->prev        = NULL;
