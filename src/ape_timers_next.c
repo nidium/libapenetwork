@@ -18,6 +18,8 @@ struct _ape_timer_t {
     int flags;
     uint64_t ticks_needs;
     uint64_t schedule;
+    /* Time of the last ape_timers_process() that executed it */
+    uint64_t last_process;
     int nexec;
     APE_timer_callback_t callback;
     APE_timer_callback_t clearfunc;
@@ -136,53 +138,87 @@ static __inline uint64_t monotonic_time_ns()
 #endif
 #endif
 
+/*
+    Returns the next timer to execute : the one with the oldest schedule, then the
+    first created. Each timer is executed at most once for a given |now|, and the ones
+    created in the meantime (identifier > |last_id|) are ignored.
+*/
+static ape_timer_t *ape_timer_next_due(ape_timers *timers,
+                                       uint64_t now,
+                                       uint64_t last_id)
+{
+    ape_timer_t *cur, *next = NULL;
+
+    for (cur = timers->head; cur != NULL; cur = cur->next) {
+        if ((cur->flags & APE_TIMER_IS_CLEARED) || cur->last_process == now
+            || cur->identifier > last_id || now < cur->schedule - 150000) {
+            continue;
+        }
+
+        if (next == NULL || cur->schedule < next->schedule
+            || (cur->schedule == next->schedule
+                && cur->identifier < next->identifier)) {
+            next = cur;
+        }
+    }
+
+    return next;
+}
+
 int ape_timers_process(ape_global *ape_ctx)
 {
     ape_timers *timers = &ape_ctx->timersng;
 
-    ape_timer_t *cur = timers->head;
-    uint64_t inums = UINT64_MAX, lastsample = 0;
+    ape_timer_t *cur;
+    uint64_t inums = UINT64_MAX, now, last_id;
 
     process_async(timers);
 
-    /* TODO: paused timer */
-    while (cur != NULL) {
-        uint64_t start;
+    now     = monotonic_time_ns();
+    last_id = timers->last_identifier;
 
-        if (cur->flags & APE_TIMER_IS_CLEARED) {
-            cur = ape_timer_destroy(timers, cur);
+    /* TODO: paused timer */
+    while ((cur = ape_timer_next_due(timers, now, last_id)) != NULL) {
+        uint64_t start = monotonic_time_ns();
+        uint64_t ret;
+        unsigned int duration;
+
+        cur->last_process = now;
+
+        ret = cur->callback(cur->arg);
+
+        //APE_DEBUG(libapenetwork", "[Timers] Timer returned %lld\n", ret);
+
+        if (ret == 0) {
+            ape_timer_destroy(timers, cur);
             continue;
         }
 
-        if ((start = monotonic_time_ns()) >= cur->schedule - 150000) {
-            uint64_t ret;
-            unsigned int duration;
+        if (ret != -1) {
+            cur->ticks_needs = ret * 1000000;
+        }
 
-            ret = cur->callback(cur->arg);
+        cur->schedule = start + cur->ticks_needs;
 
-            //APE_DEBUG(libapenetwork", "[Timers] Timer returned %lld\n", ret);
+        duration = monotonic_time_ns() - start;
 
-            if (ret == -1) {
-                cur->schedule = start + cur->ticks_needs;
-            } else if (ret == 0) {
-                cur = ape_timer_destroy(timers, cur);
-                continue;
-            } else {
-                cur->ticks_needs = ret * 1000000;
-                cur->schedule    = start + cur->ticks_needs;
-            }
+        if (cur->stats.max < duration / 1000000) {
+            cur->stats.max = duration / 1000000;
+        }
+        if (cur->stats.min == 0 || duration / 1000000 < cur->stats.min) {
+            cur->stats.min = duration / 1000000;
+        }
+        cur->stats.nexec++;
+        cur->stats.totaltime += duration / 1000000;
+    }
 
-            lastsample = monotonic_time_ns();
-            duration   = lastsample - start;
+    process_async(timers);
 
-            if (cur->stats.max < duration / 1000000) {
-                cur->stats.max = duration / 1000000;
-            }
-            if (cur->stats.min == 0 || duration / 1000000 < cur->stats.min) {
-                cur->stats.min = duration / 1000000;
-            }
-            cur->stats.nexec++;
-            cur->stats.totaltime += duration / 1000000;
+    cur = timers->head;
+    while (cur != NULL) {
+        if (cur->flags & APE_TIMER_IS_CLEARED) {
+            cur = ape_timer_destroy(timers, cur);
+            continue;
         }
 
         if (cur->schedule < inums) {
@@ -192,21 +228,22 @@ int ape_timers_process(ape_global *ape_ctx)
         cur = cur->next;
     }
 
-    process_async(timers);
-
     if (inums == UINT64_MAX) {
         return APE_TIMER_RESOLUTION;
     }
 
-    if (lastsample == 0) {
-        lastsample = monotonic_time_ns();
+    now = monotonic_time_ns();
+
+    // APE_DEBUG("libapenetwork", "[Timers] Next timer in : %lld or %d\n", inums-now,  ape_max(1,
+    // (int)((inums-now+500000)/1000000)));
+
+    /* Already late */
+    if (inums <= now) {
+        return 1;
     }
 
-    // APE_DEBUG("libapenetwork", "[Timers] Next timer in : %lld or %d\n", inums-lastsample,  ape_max(1,
-    // (int)((inums-lastsample+500000)/1000000)));
-
     return ape_max((timers->run_in_low_resolution ? 100 : 1),
-                   (int)((inums - lastsample + 500000) / 1000000));
+                   (int)((inums - now + 500000) / 1000000));
 }
 
 int APE_timer_getflags(ape_timer_t *timer)
@@ -427,6 +464,8 @@ ape_timer_t *APE_timer_create(ape_global *ape_ctx, int ms,
     timer->identifier  = timers->last_identifier;
     timer->next        = timers->head;
     timer->clearfunc   = NULL;
+
+    timer->last_process = 0;
 
     timer->stats.nexec     = 0;
     timer->stats.totaltime = 0;
