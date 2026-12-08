@@ -199,6 +199,7 @@ struct _ape_socket
     struct
     {
         struct _ape_ssl *ssl;
+        char *hostname; /* client only, sent to the server (SNI) */
         int need_write;
         uint8_t issecure;
     } SSL;

@@ -177,6 +177,7 @@ ape_socket *APE_socket_new(uint8_t pt, int from, ape_global *ape)
 
     ret->SSL.issecure   = (pt == APE_SOCKET_PT_SSL);
     ret->SSL.need_write = 0;
+    ret->SSL.hostname   = NULL;
 
     buffer_init(&ret->data_in);
     ape_init_job_list(&ret->jobs, 2);
@@ -444,6 +445,11 @@ int APE_socket_connect(ape_socket *socket, uint16_t port,
     socket->remote_port = port;
     socket->local_port  = localport;
 
+    if (APE_SOCKET_ISSECURE(socket)) {
+        free(socket->SSL.hostname);
+        socket->SSL.hostname = strdup(remote_ip_host);
+    }
+
     if (socket->states.proto == APE_SOCKET_PT_UNIX) {
         socket->dns_state = NULL;
         return ape_socket_connect_ready_to_connect(remote_ip_host, socket, 0);
@@ -606,6 +612,7 @@ static int ape_socket_free(void *arg)
     if (socket->SSL.issecure) {
         ape_ssl_destroy(socket->SSL.ssl);
     }
+    free(socket->SSL.hostname);
 
     buffer_delete(&socket->data_in);
     ape_destroy_pool_with_cleaner(socket->jobs.head,
@@ -1190,6 +1197,7 @@ int ape_socket_connected(void *arg)
     if (APE_SOCKET_ISSECURE(socket)) {
         socket->SSL.ssl
             = ape_ssl_init_con(socket->ape->ssl_global_ctx, socket->s.fd, 0);
+        ape_ssl_set_hostname(socket->SSL.ssl, socket->SSL.hostname);
     }
 
     if (socket->callbacks.on_connected != NULL) {

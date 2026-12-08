@@ -4,9 +4,7 @@
 
 #include <openssl/ssl.h>
 #include <openssl/err.h>
-#include <openssl/conf.h>
-#include <openssl/engine.h>
-#include <openssl/safestack.h>
+#include <openssl/x509v3.h>
 
 #define CIPHER_LIST "HIGH:!ADH:!MD5"
 
@@ -21,16 +19,7 @@ void ape_ssl_library_init()
 
 void ape_ssl_library_destroy()
 {
-    return;
-    FIPS_mode_set(0);
-    ENGINE_cleanup();
-    CONF_modules_unload(1);
-    CONF_modules_free();
-    EVP_cleanup();
-    CRYPTO_cleanup_all_ex_data();
-    sk_SSL_COMP_free(SSL_COMP_get_compression_methods());
-    ERR_remove_state(0);
-    ERR_free_strings();
+    /* Since 1.1.0 OpenSSL frees its resources when the process exits */
 }
 
 static void ape_ssl_info_callback(const SSL *s, int where, int ret)
@@ -153,6 +142,27 @@ ape_ssl_t *ape_ssl_init_con(ape_ssl_t *parent, int fd, int accept)
     ssl->con = con;
 
     return ssl;
+}
+
+/*
+    Set the name sent to the server (SNI). Most of the servers hosting several
+    domains refuse the connection without it.
+*/
+void ape_ssl_set_hostname(ape_ssl_t *ssl, const char *hostname)
+{
+    ASN1_OCTET_STRING *ip;
+
+    if (ssl == NULL || ssl->con == NULL || hostname == NULL) {
+        return;
+    }
+
+    /* IP addresses are not allowed (RFC 6066) */
+    if ((ip = a2i_IPADDRESS(hostname)) != NULL) {
+        ASN1_OCTET_STRING_free(ip);
+        return;
+    }
+
+    SSL_set_tlsext_host_name(ssl->con, hostname);
 }
 
 int ape_ssl_read(ape_ssl_t *ssl, void *buf, int num)
