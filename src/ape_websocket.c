@@ -112,7 +112,7 @@ void ape_ws_write(websocket_state *state, unsigned char *data, size_t len,
         payload_head[1] |= 0x80;
     }
 
-    PACK_TCP(socket_client->s.fd);
+    APE_socket_cork(socket_client);
     APE_socket_write(socket_client, payload_head, payload_length,
                      APE_DATA_COPY);
 
@@ -127,7 +127,7 @@ void ape_ws_write(websocket_state *state, unsigned char *data, size_t len,
                          APE_DATA_COPY);
     }
     APE_socket_write(socket_client, data, len, data_type);
-    FLUSH_TCP(socket_client->s.fd);
+    APE_socket_uncork(socket_client);
 }
 
 void ape_ws_close(websocket_state *state)
@@ -172,6 +172,7 @@ static void ape_ws_send_frame(websocket_state *state, int opcode)
         state->close_sent = 1;
     }
 
+    APE_socket_cork(state->socket);
     APE_socket_write(state->socket, (void *)payload_head, 2, APE_DATA_COPY);
 
     if (state->is_client /* Masking */) {
@@ -180,6 +181,7 @@ static void ape_ws_send_frame(websocket_state *state, int opcode)
         APE_socket_write(state->socket, &cipherKey, sizeof(uint32_t),
                          APE_DATA_COPY);
     }
+    APE_socket_uncork(state->socket);
 }
 
 static void ape_ws_reset_frame_state(websocket_state *websocket)

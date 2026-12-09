@@ -82,3 +82,148 @@ TEST(Socket, Simple)
     APE_destroy(g_ape);
 }
 
+
+#include <string>
+#include <vector>
+#include <netinet/tcp.h>
+#include <ape_events_loop.h>
+
+struct cork_test {
+    // What the server got at each read
+    std::vector<std::string> reads;
+    std::string all;
+    size_t expected;
+    int mode;
+    int nodelay;
+};
+
+static int cork_stop(void *arg)
+{
+    APE_loop_stop();
+
+    return 0;
+}
+
+static void cork_server_read(ape_socket *client, const uint8_t *data, size_t len,
+                             ape_global *ape, void *arg)
+{
+    struct cork_test *t = (struct cork_test *)arg;
+
+    t->reads.push_back(std::string((const char *)data, len));
+    t->all.append((const char *)data, len);
+
+    if (t->all.size() >= t->expected) {
+        APE_loop_stop();
+    }
+}
+
+static void cork_client_connected(ape_socket *s, ape_global *ape, void *arg)
+{
+    struct cork_test *t = (struct cork_test *)arg;
+    socklen_t optlen    = sizeof(t->nodelay);
+
+    getsockopt(s->s.fd, IPPROTO_TCP, TCP_NODELAY, &t->nodelay, &optlen);
+
+    if (t->mode == 0) {
+        // Three writes, one packet
+        APE_socket_cork(s);
+        APE_socket_write(s, (void *)"5\r\n", 3, APE_DATA_STATIC);
+        APE_socket_write(s, strdup("hello"), 5, APE_DATA_AUTORELEASE);
+
+        // Nothing is sent before the uncork
+        EXPECT_EQ(s->cork.used, 8u);
+
+        APE_socket_cork(s);
+        APE_socket_write(s, (void *)"\r\n", 2, APE_DATA_COPY);
+        APE_socket_uncork(s);
+
+        EXPECT_EQ(s->cork.used, 10u);
+
+        APE_socket_uncork(s);
+
+        EXPECT_EQ(s->cork.used, 0u);
+    } else {
+        // More than what is gathered : everything arrives, in order
+        std::string big(300000, 'x');
+
+        for (size_t i = 0; i < big.size(); i++) {
+            big[i] = 'a' + (i % 26);
+        }
+
+        APE_socket_cork(s);
+        APE_socket_write(s, (void *)"<", 1, APE_DATA_STATIC);
+        APE_socket_write(s, (void *)big.data(), 40000, APE_DATA_COPY);
+        APE_socket_write(s, (void *)(big.data() + 40000), 40000, APE_DATA_COPY);
+        APE_socket_write(s, (void *)(big.data() + 80000), 220000,
+                         APE_DATA_COPY);
+        APE_socket_write(s, (void *)">", 1, APE_DATA_STATIC);
+        APE_socket_uncork(s);
+    }
+}
+
+static void cork_run(struct cork_test *t, uint16_t port)
+{
+    ape_global *g_ape = APE_init();
+    ape_socket *server, *client;
+
+    server = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
+    server->callbacks.on_read = cork_server_read;
+    server->callbacks.arg     = t;
+
+    ASSERT_NE(APE_socket_listen(server, port, "127.0.0.1", 0, 1), -1);
+
+    client = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
+    client->callbacks.on_connected = cork_client_connected;
+    client->callbacks.arg          = t;
+
+    ASSERT_NE(APE_socket_connect(client, port, "127.0.0.1", 0), -1);
+
+    APE_timer_create(g_ape, 3000, cork_stop, NULL);
+
+    ape_running = 1;
+    APE_loop_run(g_ape);
+
+    APE_destroy(g_ape);
+}
+
+// The parts of a message written while the socket is corked are sent as one packet
+TEST(Socket, Cork)
+{
+    struct cork_test t;
+
+    t.mode     = 0;
+    t.expected = 10;
+    t.nodelay  = 0;
+
+    cork_run(&t, 47311);
+
+    EXPECT_NE(t.nodelay, 0);
+    EXPECT_EQ(t.all, "5\r\nhello\r\n");
+    EXPECT_EQ(t.reads.size(), 1u);
+}
+
+TEST(Socket, CorkBigData)
+{
+    struct cork_test t;
+
+    t.mode     = 1;
+    t.expected = 300002;
+    t.nodelay  = 0;
+
+    cork_run(&t, 47312);
+
+    ASSERT_EQ(t.all.size(), 300002u);
+    EXPECT_EQ(t.all[0], '<');
+    EXPECT_EQ(t.all[300001], '>');
+
+    bool ordered = true;
+
+    for (size_t i = 0; i < 300000; i++) {
+        if (t.all[i + 1] != (char)('a' + (i % 26))) {
+            ordered = false;
+            break;
+        }
+    }
+
+    EXPECT_TRUE(ordered);
+}

@@ -30,24 +30,12 @@
 
 
 
-/* TODO: TCP_NOPUSH  */
-
-#ifdef TCP_CORK
-#define PACK_TCP(fd)                                                      \
-    do {                                                                  \
-        int __state = 1;                                                  \
-        setsockopt(fd, IPPROTO_TCP, TCP_CORK, &__state, sizeof(__state)); \
-    } while (0)
-
-#define FLUSH_TCP(fd)                                                     \
-    do {                                                                  \
-        int __state = 0;                                                  \
-        setsockopt(fd, IPPROTO_TCP, TCP_CORK, &__state, sizeof(__state)); \
-    } while (0)
-#else
-#define PACK_TCP(fd) ((void)fd);
-#define FLUSH_TCP(fd) ((void)fd);
-#endif
+/*
+    The writes done while a socket is corked are gathered and sent at once
+    (one packet, one TLS record) by APE_socket_uncork(). What is bigger than
+    this is sent directly.
+*/
+#define APE_SOCKET_CORK_MAX_SIZE (64 * 1024)
 
 
 enum ape_socket_flags
@@ -191,6 +179,15 @@ struct _ape_socket
         uint8_t verify; /* client only, 1 by default */
     } SSL;
 
+    struct
+    {
+        unsigned char *data;
+        size_t used;
+        size_t size;
+        /* APE_socket_cork() calls without their APE_socket_uncork() yet */
+        int depth;
+    } cork;
+
     uint16_t remote_port;
     uint16_t local_port;
     size_t max_buffer_memory_mb;
@@ -255,6 +252,14 @@ int APE_socket_write(ape_socket *socket,
                      size_t len,
                      ape_socket_data_autorelease data_type);
 int APE_socket_writev(ape_socket *socket, const struct iovec *iov, int iovcnt);
+/*
+    Gather the next writes, until APE_socket_uncork() : a message written in
+    several parts (headers then body, a frame then its payload) is sent as
+    one. Calls can be nested, the data is sent by the last uncork.
+    The socket has TCP_NODELAY : without this, each write is a packet.
+*/
+void APE_socket_cork(ape_socket *socket);
+void APE_socket_uncork(ape_socket *socket);
 int APE_sendfile(ape_socket *socket, const char *file);
 int APE_socket_is_online(ape_socket *socket);
 

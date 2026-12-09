@@ -21,6 +21,7 @@
 #ifdef USE_EPOLL_HANDLER
 
 #include <sys/eventfd.h>
+#include <sys/syscall.h>
 
 static int event_epoll_add(struct _fdevent *ev, ape_event_descriptor *evd,
                            int bitadd)
@@ -71,11 +72,34 @@ static int event_epoll_mod(struct _fdevent *ev, ape_event_descriptor *evd,
     return 1;
 }
 
-static int event_epoll_poll(struct _fdevent *ev, int timeout_ms)
+static int event_epoll_poll(struct _fdevent *ev, int64_t timeout_ns)
 {
     int nfds;
 
-    if ((nfds = epoll_wait(ev->epoll_fd, ev->events, ev->basemem, timeout_ms))
+#ifdef SYS_epoll_pwait2
+    /* Linux 5.11 : a timeout in nanoseconds, epoll_wait() only has milliseconds */
+    static int has_pwait2 = 1;
+
+    if (has_pwait2) {
+        struct timespec ts;
+
+        ts.tv_sec  = timeout_ns / 1000000000;
+        ts.tv_nsec = timeout_ns % 1000000000;
+
+        nfds = syscall(SYS_epoll_pwait2, ev->epoll_fd, ev->events, ev->basemem,
+                       &ts, NULL, 0);
+
+        if (nfds != -1 || errno != ENOSYS) {
+            return nfds;
+        }
+
+        has_pwait2 = 0;
+    }
+#endif
+
+    /* Rounded up : a timer is never executed before its time */
+    if ((nfds = epoll_wait(ev->epoll_fd, ev->events, ev->basemem,
+                           (int)((timeout_ns + 999999) / 1000000)))
         == -1) {
         return -1;
     }

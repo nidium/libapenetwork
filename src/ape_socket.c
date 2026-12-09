@@ -67,6 +67,7 @@ static int ape_socket_queue_data(ape_socket *socket, unsigned char *data,
                                  size_t len, size_t offset,
                                  ape_socket_data_autorelease data_type);
 static void ape_init_job_list(ape_pool_list_t *list, size_t n);
+static void ape_socket_cork_flush(ape_socket *socket);
 
 __inline static void
 ape_socket_release_data(unsigned char *data,
@@ -142,6 +143,17 @@ ape_socket *APE_socket_new(uint8_t pt, int from, ape_global *ape)
         APE_ERROR("libapenetwork", "[Socket] Can not create socket(%d) : %s\n", SOCKERRNO,
                strerror(SOCKERRNO));
         return NULL;
+    }
+
+    if (pt == APE_SOCKET_PT_TCP || pt == APE_SOCKET_PT_SSL) {
+        /*
+            No Nagle algorithm : it delays a small write until the previous
+            one is acknowledged, which the peer can itself delay by 40ms.
+            What has to go together is gathered by APE_socket_cork().
+        */
+        int nodelay = 1;
+
+        setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     }
 
     ret = malloc(sizeof(*ret));
@@ -476,6 +488,14 @@ void APE_socket_shutdown(ape_socket *socket)
     if (socket->states.state != APE_SOCKET_ST_ONLINE) {
         return;
     }
+
+    /* What was written before the shutdown is sent before it */
+    ape_socket_cork_flush(socket);
+
+    if (socket->states.state != APE_SOCKET_ST_ONLINE) {
+        return;
+    }
+
     if ((socket->states.flags & APE_SOCKET_WOULD_BLOCK)
         || (socket->jobs.head->flags & APE_SOCKET_JOB_ACTIVE)) {
         ape_socket_job_get_slot(socket, APE_SOCKET_JOB_SHUTDOWN);
@@ -607,6 +627,8 @@ static int ape_socket_free(void *arg)
 
     ape_socket_free_lz4(socket);
 
+    free(socket->cork.data);
+
     if (socket->delay_timer) {
         APE_timer_destroy(socket->ape, socket->delay_timer);
     }
@@ -666,6 +688,9 @@ int APE_sendfile(ape_socket *socket, const char *file)
     if (socket->states.state != APE_SOCKET_ST_ONLINE) {
         return 0;
     }
+
+    /* The file goes after what was written before it */
+    ape_socket_cork_flush(socket);
 
     if ((fd = open(file, O_RDONLY)) == -1) {
         APE_ERROR("libapenetwork", "[Socket] Failed to open %s - %s\n", file, strerror(errno));
@@ -760,6 +785,8 @@ int APE_socket_writev(ape_socket *socket, const struct iovec *iov, int iovcnt)
         return -1;
     }
 
+    ape_socket_cork_flush(socket);
+
     if ((socket->states.flags & APE_SOCKET_WOULD_BLOCK)
         || (socket->jobs.head->flags & APE_SOCKET_JOB_ACTIVE)) {
         return 1;
@@ -775,6 +802,43 @@ int APE_socket_writev(ape_socket *socket, const struct iovec *iov, int iovcnt)
     return 0;
 }
 
+/* Send what was written while the socket was corked */
+static void ape_socket_cork_flush(ape_socket *socket)
+{
+    size_t used = socket->cork.used;
+    int depth   = socket->cork.depth;
+
+    if (used == 0) {
+        return;
+    }
+
+    socket->cork.used  = 0;
+    socket->cork.depth = 0;
+
+    /* Copied if it can't be written right now : the buffer is used again */
+    APE_socket_write(socket, socket->cork.data, used, APE_DATA_COPY);
+
+    socket->cork.depth = depth;
+}
+
+void APE_socket_cork(ape_socket *socket)
+{
+    if (socket) {
+        socket->cork.depth++;
+    }
+}
+
+void APE_socket_uncork(ape_socket *socket)
+{
+    if (!socket || socket->cork.depth == 0) {
+        return;
+    }
+
+    if (--socket->cork.depth == 0) {
+        ape_socket_cork_flush(socket);
+    }
+}
+
 int APE_socket_write(ape_socket *socket, void *data, size_t len,
                      ape_socket_data_autorelease data_type)
 {
@@ -787,6 +851,39 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
         ape_socket_release_data(
             data, (data_type == APE_DATA_COPY ? APE_DATA_OWN : data_type));
         return -1;
+    }
+
+    if (socket->cork.depth > 0) {
+        if (socket->cork.used + len > APE_SOCKET_CORK_MAX_SIZE) {
+            /* Too much to gather : in order, what waits first */
+            ape_socket_cork_flush(socket);
+
+            if (socket->states.state != APE_SOCKET_ST_ONLINE) {
+                ape_socket_release_data(
+                    data,
+                    (data_type == APE_DATA_COPY ? APE_DATA_OWN : data_type));
+                return -1;
+            }
+        }
+
+        if (len <= APE_SOCKET_CORK_MAX_SIZE) {
+            if (socket->cork.used + len > socket->cork.size) {
+                socket->cork.size
+                    = ape_max(socket->cork.used + len,
+                              ape_min(socket->cork.size * 2 + 1024,
+                                      APE_SOCKET_CORK_MAX_SIZE));
+                socket->cork.data
+                    = realloc(socket->cork.data, socket->cork.size);
+            }
+
+            memcpy(socket->cork.data + socket->cork.used, data, len);
+            socket->cork.used += len;
+
+            ape_socket_release_data(
+                data, (data_type == APE_DATA_COPY ? APE_DATA_OWN : data_type));
+
+            return 0;
+        }
     }
 
     if ((socket->states.flags & APE_SOCKET_WOULD_BLOCK)

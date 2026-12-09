@@ -68,13 +68,13 @@ static int event_kqueue_mod(struct _fdevent *ev, ape_event_descriptor *evd,
     return event_kqueue_add(ev, evd, bitadd);
 }
 
-static int event_kqueue_poll(struct _fdevent *ev, int timeout_ms)
+static int event_kqueue_poll(struct _fdevent *ev, int64_t timeout_ns)
 {
     int nfds;
     struct timespec ts;
 
-    ts.tv_sec  = timeout_ms / 1000;
-    ts.tv_nsec = (timeout_ms % 1000) * 1000000;
+    ts.tv_sec  = timeout_ns / 1000000000;
+    ts.tv_nsec = timeout_ns % 1000000000;
 
     if ((nfds = kevent(ev->kq_fd, NULL, 0, ev->events, ev->basemem * 2, &ts))
         == -1) {

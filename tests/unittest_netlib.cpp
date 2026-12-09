@@ -22,7 +22,8 @@ TEST(Netlib, Simple)
     EXPECT_EQ(g_ape->is_running, 1);
     EXPECT_EQ(g_ape->timersng.run_in_low_resolution, 0);
     EXPECT_EQ(g_ape->timersng.last_identifier, 0);
-    EXPECT_TRUE(g_ape->timersng.head == NULL);
+    EXPECT_TRUE(g_ape->timersng.heap_len == 0);
+    EXPECT_TRUE(g_ape->timersng.pending == NULL);
     EXPECT_TRUE(g_ape->ctx == NULL);
 
     ape_running = g_ape->is_running = 0;

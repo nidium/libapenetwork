@@ -214,10 +214,14 @@ void buffer_prepare(buffer *b, size_t size)
         b->used = 0;
         b->data = malloc(sizeof(char) * b->size);
     } else if (b->used + size > b->size) {
-        if (size == 0) {
-            size = 1;
-        }
-        b->size += size;
+        /*
+            Grow by half at least : appending in a loop then copies the
+            data a constant number of times, not once per call.
+        */
+        size_t needed = b->used + ape_max(size, 1);
+        size_t grown  = b->size + b->size / 2;
+
+        b->size = ape_max(needed, grown);
         b->data = realloc(b->data, sizeof(char) * b->size);
     }
 #if APE_USE_ZLIB
@@ -234,10 +238,10 @@ static void buffer_prepare_for(buffer *b, size_t size, size_t forsize)
         b->used = 0;
         b->data = malloc(sizeof(char) * b->size);
     } else if (b->used + forsize > b->size) {
-        if (size == 0) {
-            size = 1;
-        }
-        b->size += size;
+        size_t needed = b->used + ape_max(ape_max(size, forsize), 1);
+        size_t grown  = b->size + b->size / 2;
+
+        b->size = ape_max(needed, grown);
         b->data = realloc(b->data, sizeof(char) * b->size);
     }
 #if APE_USE_ZLIB

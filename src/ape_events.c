@@ -88,11 +88,11 @@ void events_shrink(struct _fdevent *ev)
                    ape_max(APE_DEFAULT_EVENTS_SIZE, _nextpoweroftwo(ev->nfd)));
 }
 
-int events_poll(struct _fdevent *ev, int timeout_ms)
+int events_poll(struct _fdevent *ev, int64_t timeout_ns)
 {
     int nfds;
 
-    if ((nfds = ev->poll(ev, timeout_ms)) == -1) {
+    if ((nfds = ev->poll(ev, timeout_ns)) == -1) {
         return -1;
     }
 

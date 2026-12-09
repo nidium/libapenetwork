@@ -57,7 +57,8 @@ struct _fdevent {
     int (*add)(struct _fdevent *ev, ape_event_descriptor *evd, int bitadd);
     int (*mod)(struct _fdevent *ev, ape_event_descriptor *evd, int bitadd);
     int (*del)(struct _fdevent *ev, int fd);
-    int (*poll)(struct _fdevent *ev, int timeoutms);
+    /* The timeout is in nanoseconds */
+    int (*poll)(struct _fdevent *ev, int64_t timeout_ns);
     int (*revent)(struct _fdevent *ev, int idx);
     int (*reload)(struct _fdevent *ev);
     void (*setsize)(struct _fdevent *ev, int size);
@@ -97,7 +98,7 @@ int events_add(ape_event_descriptor *evd, int bitadd, ape_global *ape);
 int events_mod(ape_event_descriptor *evd, int bitadd, ape_global *ape);
 int events_del(int fd, ape_global *ape);
 ape_event_descriptor *events_get_current_evd(struct _fdevent *ev, int i);
-int events_poll(struct _fdevent *ev, int timeout_ms);
+int events_poll(struct _fdevent *ev, int64_t timeout_ns);
 void events_shrink(struct _fdevent *ev);
 void events_setsize(struct _fdevent *ev, int size);
 

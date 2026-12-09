@@ -53,7 +53,11 @@ ape_global *APE_init()
     ape->is_running = 1;
 
     ape->timersng.run_in_low_resolution = 0;
-    ape->timersng.head                  = NULL;
+    ape->timersng.heap                  = NULL;
+    ape->timersng.heap_len              = 0;
+    ape->timersng.heap_size             = 0;
+    ape->timersng.pending               = NULL;
+    ape->timersng.processing            = 0;
     ape->timersng.head_async            = NULL;
     ape->timersng.last_identifier       = 0;
 

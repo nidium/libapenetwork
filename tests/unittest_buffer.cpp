@@ -45,8 +45,12 @@ TEST(Buffer, Append)
     buffer_prepare(buf, 2);
     EXPECT_EQ(buf->size, 8);
 
+    // Grows by half, or to what is asked if it's more
     buffer_prepare(buf, 10);
-    EXPECT_EQ(buf->size, 18);
+    EXPECT_EQ(buf->size, 12);
+
+    buffer_prepare(buf, 20);
+    EXPECT_EQ(buf->size, 20);
 
     buffer_append_string(buf, "Hello");
     EXPECT_EQ(buf->used, 5);
@@ -111,7 +115,7 @@ TEST(Buffer, UTF8)
 
     buf = buffer_new(1);
     buffer_append_string(buf, "诶");
-    EXPECT_EQ(buf->size, 5);
+    EXPECT_EQ(buf->size, 4);
     EXPECT_EQ(buf->used, 3);
 
     len  = buf->used;
@@ -137,3 +141,27 @@ TEST(Buffer, UTF8)
     free(copy);
 }
 
+
+// Appending in a loop reallocates a logarithmic number of times
+TEST(Buffer, Growth)
+{
+    buffer *buf = buffer_new(16);
+    int reallocs = 0;
+    size_t size  = buf->size;
+
+    for (int i = 0; i < 100000; i++) {
+        buffer_append_data(buf, (const unsigned char *)"0123456789", 10);
+
+        if (buf->size != size) {
+            size = buf->size;
+            reallocs++;
+        }
+    }
+
+    EXPECT_EQ(buf->used, 1000000u);
+    EXPECT_LT(reallocs, 40);
+    EXPECT_LE(buf->size, buf->used + buf->used / 2 + 16);
+    EXPECT_TRUE(memcmp(buf->data + 999990, "0123456789", 10) == 0);
+
+    buffer_destroy(buf);
+}

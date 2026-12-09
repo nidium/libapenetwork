@@ -51,7 +51,8 @@ void APE_loop_run(ape_global *ape)
     int nfd, fd, bitev;
 
     ape_event_descriptor *evd;
-    int nexttimeout = 1;
+    /* In nanoseconds */
+    int64_t nexttimeout = 1000000;
 // uint64_t start_monotonic = mach_absolute_time(), end_monotonic;
 event_loop:
     while (ape->is_running && ape_running) {
@@ -61,8 +62,8 @@ event_loop:
         events_shrink(&ape->events);
 
         if (ape->events.wakeup == NULL
-            && nexttimeout > APE_WAKEUP_POLL_INTERVAL_MS) {
-            nexttimeout = APE_WAKEUP_POLL_INTERVAL_MS;
+            && nexttimeout > (int64_t)APE_WAKEUP_POLL_INTERVAL_MS * 1000000) {
+            nexttimeout = (int64_t)APE_WAKEUP_POLL_INTERVAL_MS * 1000000;
         }
 
         if ((nfd = events_poll(&ape->events, nexttimeout)) == -1) {
@@ -185,7 +186,7 @@ event_loop:
             ape->wakeup.callback(ape, ape->wakeup.arg);
         }
 
-        nexttimeout = ape_timers_process(ape);
+        nexttimeout = ape_timers_process_ns(ape);
     }
 
     if (ape->is_running && ape->kill_handler && ape->kill_handler(0, ape)) {

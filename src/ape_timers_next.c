@@ -11,11 +11,21 @@
 
 static void process_async(ape_timers *timers);
 static void del_async_all(ape_timers *timers);
-static ape_timer_t *ape_timer_destroy(ape_timers *timers, ape_timer_t *timer);
+static void ape_timer_destroy(ape_timers *timers, ape_timer_t *timer);
+
+/*
+    A timer is either in the heap (waiting for its schedule) or in the
+    |pending| list : being executed, executed or created during the current
+    ape_timers_process(), or cleared. The list goes back to the heap (or is
+    destroyed) at the end of each ape_timers_process().
+*/
+#define TIMER_NOT_IN_HEAP ((size_t)-1)
 
 struct _ape_timer_t {
     uint64_t identifier;
     int flags;
+    /* Its callback is running */
+    int executing;
     uint64_t ticks_needs;
     uint64_t schedule;
     /* Time of the last ape_timers_process() that executed it */
@@ -32,6 +42,10 @@ struct _ape_timer_t {
         unsigned int totaltime;
     } stats;
 
+    /* Position in the heap, or TIMER_NOT_IN_HEAP */
+    size_t heap_index;
+
+    /* Pending list */
     struct _ape_timer_t *next;
     struct _ape_timer_t *prev;
 };
@@ -68,68 +82,239 @@ static __inline uint64_t monotonic_time_ns()
 #endif
 
 /*
-    Returns the next timer to execute : the one with the oldest schedule, then the
-    first created. Each timer is executed at most once for a given |now|, and the ones
-    created in the meantime (identifier > |last_id|) are ignored.
+    Binary heap : the first timer is the next one to execute, the one with
+    the oldest schedule, then the first created.
 */
-static ape_timer_t *ape_timer_next_due(ape_timers *timers,
-                                       uint64_t now,
-                                       uint64_t last_id)
+static __inline int timer_before(const ape_timer_t *a, const ape_timer_t *b)
 {
-    ape_timer_t *cur, *next = NULL;
+    return a->schedule < b->schedule
+           || (a->schedule == b->schedule && a->identifier < b->identifier);
+}
 
-    for (cur = timers->head; cur != NULL; cur = cur->next) {
-        if ((cur->flags & APE_TIMER_IS_CLEARED) || cur->last_process == now
-            || cur->identifier > last_id || now < cur->schedule - 150000) {
+static __inline void heap_set(ape_timers *timers, size_t i, ape_timer_t *timer)
+{
+    timers->heap[i]   = timer;
+    timer->heap_index = i;
+}
+
+static void heap_sift_up(ape_timers *timers, size_t i)
+{
+    ape_timer_t *timer = timers->heap[i];
+
+    while (i > 0) {
+        size_t parent = (i - 1) / 2;
+
+        if (!timer_before(timer, timers->heap[parent])) {
+            break;
+        }
+
+        heap_set(timers, i, timers->heap[parent]);
+        i = parent;
+    }
+
+    heap_set(timers, i, timer);
+}
+
+static void heap_sift_down(ape_timers *timers, size_t i)
+{
+    ape_timer_t *timer = timers->heap[i];
+
+    for (;;) {
+        size_t child = i * 2 + 1;
+
+        if (child >= timers->heap_len) {
+            break;
+        }
+
+        if (child + 1 < timers->heap_len
+            && timer_before(timers->heap[child + 1], timers->heap[child])) {
+            child++;
+        }
+
+        if (!timer_before(timers->heap[child], timer)) {
+            break;
+        }
+
+        heap_set(timers, i, timers->heap[child]);
+        i = child;
+    }
+
+    heap_set(timers, i, timer);
+}
+
+static void heap_push(ape_timers *timers, ape_timer_t *timer)
+{
+    if (timers->heap_len == timers->heap_size) {
+        timers->heap_size = timers->heap_size ? timers->heap_size * 2 : 64;
+        timers->heap      = (ape_timer_t **)realloc(
+            timers->heap, sizeof(ape_timer_t *) * timers->heap_size);
+    }
+
+    timers->heap[timers->heap_len] = timer;
+    timer->heap_index              = timers->heap_len;
+    timers->heap_len++;
+
+    heap_sift_up(timers, timer->heap_index);
+}
+
+static void heap_remove(ape_timers *timers, ape_timer_t *timer)
+{
+    size_t i = timer->heap_index;
+    ape_timer_t *last;
+
+    timer->heap_index = TIMER_NOT_IN_HEAP;
+    timers->heap_len--;
+
+    if (i == timers->heap_len) {
+        return;
+    }
+
+    last = timers->heap[timers->heap_len];
+    heap_set(timers, i, last);
+
+    if (i > 0 && timer_before(last, timers->heap[(i - 1) / 2])) {
+        heap_sift_up(timers, i);
+    } else {
+        heap_sift_down(timers, i);
+    }
+}
+
+static void pending_add(ape_timers *timers, ape_timer_t *timer)
+{
+    timer->prev = NULL;
+    timer->next = timers->pending;
+
+    if (timers->pending != NULL) {
+        timers->pending->prev = timer;
+    }
+
+    timers->pending = timer;
+}
+
+static void pending_remove(ape_timers *timers, ape_timer_t *timer)
+{
+    if (timer->prev == NULL) {
+        timers->pending = timer->next;
+    } else {
+        timer->prev->next = timer->next;
+    }
+    if (timer->next != NULL) {
+        timer->next->prev = timer->prev;
+    }
+
+    timer->next = timer->prev = NULL;
+}
+
+/* Take the timer out of the heap, until the end of ape_timers_process() */
+static void timer_set_pending(ape_timers *timers, ape_timer_t *timer)
+{
+    if (timer->heap_index != TIMER_NOT_IN_HEAP) {
+        heap_remove(timers, timer);
+        pending_add(timers, timer);
+    }
+}
+
+/*
+    Give the pending timers back to the heap, and destroy the cleared ones.
+    The ones being executed (by a caller, when this is reentered) stay.
+*/
+static void pending_flush(ape_timers *timers)
+{
+    ape_timer_t *cur = timers->pending, *next;
+
+    for (; cur != NULL; cur = next) {
+        next = cur->next;
+
+        if (cur->executing) {
             continue;
         }
 
-        if (next == NULL || cur->schedule < next->schedule
-            || (cur->schedule == next->schedule
-                && cur->identifier < next->identifier)) {
-            next = cur;
+        if (cur->flags & APE_TIMER_IS_CLEARED) {
+            /* The clear function could destroy the next one */
+            ape_timer_destroy(timers, cur);
+            next = timers->pending;
+            continue;
         }
-    }
 
-    return next;
+        pending_remove(timers, cur);
+        heap_push(timers, cur);
+    }
 }
 
-int ape_timers_process(ape_global *ape_ctx)
+int64_t ape_timers_process_ns(ape_global *ape_ctx)
 {
     ape_timers *timers = &ape_ctx->timersng;
 
     ape_timer_t *cur;
-    uint64_t inums = UINT64_MAX, now, last_id;
+    uint64_t now, last_id;
 
     process_async(timers);
 
     now     = monotonic_time_ns();
     last_id = timers->last_identifier;
 
-    /* TODO: paused timer */
-    while ((cur = ape_timer_next_due(timers, now, last_id)) != NULL) {
-        uint64_t start = monotonic_time_ns();
-        uint64_t ret;
+    /*
+        The timers created from now on wait in the pending list : each timer
+        is executed at most once, and the new ones are for the next call.
+        TODO: paused timer
+    */
+    timers->processing++;
+
+    while (timers->heap_len > 0) {
+        uint64_t start, end;
+        int ret;
         unsigned int duration;
 
+        cur = timers->heap[0];
+
+        if (now + 150000 < cur->schedule) {
+            break;
+        }
+
+        /* Only when this is reentered from a callback */
+        if (cur->last_process == now || cur->identifier > last_id) {
+            break;
+        }
+
+        timer_set_pending(timers, cur);
+
+        start = monotonic_time_ns();
+
         cur->last_process = now;
+        cur->executing    = 1;
 
         ret = cur->callback(cur->arg);
 
+        cur->executing = 0;
+
         //APE_DEBUG(libapenetwork", "[Timers] Timer returned %lld\n", ret);
 
-        if (ret == 0) {
+        if (ret == 0 || (cur->flags & APE_TIMER_IS_CLEARED)) {
             ape_timer_destroy(timers, cur);
             continue;
         }
 
-        if (ret != -1) {
-            cur->ticks_needs = ret * 1000000;
+        end = monotonic_time_ns();
+
+        if (ret != -1 && (uint64_t)ret * 1000000 != cur->ticks_needs) {
+            /* A new delay, from the time it was called */
+            cur->ticks_needs = (uint64_t)ret * 1000000;
+            cur->schedule    = start + cur->ticks_needs;
+        } else {
+            /*
+                Same interval : from the time it should have been called, so
+                the delays of the loop don't add up (a late call is followed
+                by a shorter wait). When more than one interval late, the
+                missed calls are skipped.
+            */
+            cur->schedule += cur->ticks_needs;
+
+            if (cur->schedule + cur->ticks_needs <= end) {
+                cur->schedule = start + cur->ticks_needs;
+            }
         }
 
-        cur->schedule = start + cur->ticks_needs;
-
-        duration = monotonic_time_ns() - start;
+        duration = end - start;
 
         if (cur->stats.max < duration / 1000000) {
             cur->stats.max = duration / 1000000;
@@ -141,38 +326,45 @@ int ape_timers_process(ape_global *ape_ctx)
         cur->stats.totaltime += duration / 1000000;
     }
 
+    timers->processing--;
+
+    pending_flush(timers);
+
     process_async(timers);
 
-    cur = timers->head;
-    while (cur != NULL) {
-        if (cur->flags & APE_TIMER_IS_CLEARED) {
-            cur = ape_timer_destroy(timers, cur);
-            continue;
-        }
-
-        if (cur->schedule < inums) {
-            inums = cur->schedule;
-        }
-
-        cur = cur->next;
+    /* The asyncs could have cleared timers */
+    if (timers->pending != NULL) {
+        pending_flush(timers);
     }
 
-    if (inums == UINT64_MAX) {
-        return APE_TIMER_RESOLUTION;
+    if (timers->heap_len == 0) {
+        return (int64_t)APE_TIMER_RESOLUTION * 1000000;
     }
 
     now = monotonic_time_ns();
+    cur = timers->heap[0];
 
-    // APE_DEBUG("libapenetwork", "[Timers] Next timer in : %lld or %d\n", inums-now,  ape_max(1,
-    // (int)((inums-now+500000)/1000000)));
+    // APE_DEBUG("libapenetwork", "[Timers] Next timer in : %lld\n", cur->schedule - now);
 
-    /* Already late */
-    if (inums <= now) {
-        return 1;
+    if (timers->run_in_low_resolution) {
+        return ape_max((int64_t)100 * 1000000,
+                       (int64_t)(cur->schedule - now));
     }
 
-    return ape_max((timers->run_in_low_resolution ? 100 : 1),
-                   (int)((inums - now + 500000) / 1000000));
+    /* Already late */
+    if (cur->schedule <= now) {
+        return 0;
+    }
+
+    return (int64_t)(cur->schedule - now);
+}
+
+/* In milliseconds, at least 1 */
+int ape_timers_process(ape_global *ape_ctx)
+{
+    int64_t ns = ape_timers_process_ns(ape_ctx);
+
+    return ape_max(1, (int)((ns + 500000) / 1000000));
 }
 
 int APE_timer_getflags(ape_timer_t *timer)
@@ -227,12 +419,20 @@ ape_timer_t *APE_timer_getbyid(ape_global *ape_ctx, uint64_t identifier)
 {
     ape_timer_t *cur;
     ape_timers *timers = &ape_ctx->timersng;
+    size_t i;
 
-    for (cur = timers->head; cur != NULL; cur = cur->next) {
+    for (i = 0; i < timers->heap_len; i++) {
+        if (timers->heap[i]->identifier == identifier) {
+            return timers->heap[i];
+        }
+    }
+
+    for (cur = timers->pending; cur != NULL; cur = cur->next) {
         if (cur->identifier == identifier) {
             return cur;
         }
     }
+
     return NULL;
 }
 
@@ -246,50 +446,74 @@ uint64_t APE_timer_getid(ape_timer_t *timer)
     return timer->identifier;
 }
 
+/*
+    The timer isn't executed anymore. It's destroyed (and its clear function
+    called) by the next ape_timers_process(), not here : this can be called
+    by its own callback.
+*/
 void APE_timer_clearbyid(ape_global *ape_ctx, uint64_t identifier, int force)
 {
-    ape_timer_t *cur;
     ape_timers *timers = &ape_ctx->timersng;
+    ape_timer_t *cur   = APE_timer_getbyid(ape_ctx, identifier);
 
-    for (cur = timers->head; cur != NULL; cur = cur->next) {
-        if (cur->identifier == identifier) {
-            if (!(cur->flags & APE_TIMER_IS_PROTECTED)
-                || ((cur->flags & APE_TIMER_IS_PROTECTED) && force)) {
-
-                cur->flags |= APE_TIMER_IS_CLEARED;
-            }
-            return;
-        }
+    if (cur == NULL) {
+        return;
     }
+
+    if (!(cur->flags & APE_TIMER_IS_PROTECTED) || force) {
+        cur->flags |= APE_TIMER_IS_CLEARED;
+
+        timer_set_pending(timers, cur);
+    }
+}
+
+static void timers_destroy(ape_timers *timers, int unprotected_only)
+{
+    ape_timer_t *cur, *next;
+    size_t i = 0;
+
+    while (i < timers->heap_len) {
+        cur = timers->heap[i];
+
+        if (unprotected_only && (cur->flags & APE_TIMER_IS_PROTECTED)) {
+            i++;
+            continue;
+        }
+
+        /* Another timer takes its place in the heap */
+        ape_timer_destroy(timers, cur);
+    }
+
+    for (cur = timers->pending; cur != NULL; cur = next) {
+        next = cur->next;
+
+        if (unprotected_only && (cur->flags & APE_TIMER_IS_PROTECTED)) {
+            continue;
+        }
+
+        ape_timer_destroy(timers, cur);
+    }
+
+    del_async_all(timers);
 }
 
 void APE_timers_destroy_unprotected(ape_global *ape_ctx)
 {
-    ape_timers *timers = &ape_ctx->timersng;
-    ape_timer_t *cur   = timers->head;
-
-    while (cur != NULL) {
-        if (!(cur->flags & APE_TIMER_IS_PROTECTED)) {
-            cur = ape_timer_destroy(timers, cur);
-            continue;
-        }
-
-        cur = cur->next;
-    }
-
-    del_async_all(timers);
+    timers_destroy(&ape_ctx->timersng, 1);
 }
 
 void APE_timers_destroy_all(ape_global *ape_ctx)
 {
     ape_timers *timers = &ape_ctx->timersng;
-    ape_timer_t *cur   = timers->head;
 
-    while (cur != NULL) {
-        cur = ape_timer_destroy(timers, cur);
+    timers_destroy(timers, 0);
+
+    if (timers->heap_len == 0) {
+        free(timers->heap);
+
+        timers->heap      = NULL;
+        timers->heap_size = 0;
     }
-
-    del_async_all(timers);
 }
 
 static void del_async_all(ape_timers *timers)
@@ -309,35 +533,35 @@ static void del_async_all(ape_timers *timers)
     }
 }
 
-/* delete *timer* and returns *timer->next* */
-static ape_timer_t *ape_timer_destroy(ape_timers *timers, ape_timer_t *timer)
+/*
+    A timer can't be freed while its callback runs : it's then cleared, and
+    destroyed when the callback returns.
+*/
+static void ape_timer_destroy(ape_timers *timers, ape_timer_t *timer)
 {
-    ape_timer_t *ret;
+    if (timer->executing) {
+        timer->flags |= APE_TIMER_IS_CLEARED;
+        return;
+    }
 
-    if (timer->prev == NULL) {
-        timers->head = timer->next;
+    if (timer->heap_index != TIMER_NOT_IN_HEAP) {
+        heap_remove(timers, timer);
     } else {
-        timer->prev->next = timer->next;
+        pending_remove(timers, timer);
     }
-    if (timer->next != NULL) {
-        timer->next->prev = timer->prev;
-    }
-    ret = timer->next;
 
     if (timer->clearfunc) {
         timer->clearfunc(timer->arg);
     }
 
     free(timer);
-
-    return ret;
 }
 
 void APE_timer_destroy(ape_global *ape_ctx, ape_timer_t *timer)
 {
     ape_timers *timers = &ape_ctx->timersng;
 
-    (void)ape_timer_destroy(timers, timer);
+    ape_timer_destroy(timers, timer);
 }
 
 void ape_timer_stats_print(ape_timer_t *timer)
@@ -354,9 +578,13 @@ void ape_timers_stats_print(ape_global *ape_ctx)
 {
     ape_timer_t *cur;
     ape_timers *timers = &ape_ctx->timersng;
+    size_t i;
 
     APE_DEBUG("libapenetwork", "[Timers] Id\t\ttimes\texec\t\tmax\t\tmin\t\tavg\n");
-    for (cur = timers->head; cur != NULL; cur = cur->next) {
+    for (i = 0; i < timers->heap_len; i++) {
+        ape_timer_stats_print(timers->heap[i]);
+    }
+    for (cur = timers->pending; cur != NULL; cur = cur->next) {
         ape_timer_stats_print(cur);
     }
 }
@@ -420,14 +648,16 @@ ape_timer_t *APE_timer_create(ape_global *ape_ctx, int ms,
     ape_timer_t *timer = (ape_timer_t *)malloc(sizeof(ape_timer_t));
     timers->last_identifier++;
     timer->callback    = cb;
-    timer->ticks_needs = (uint64_t)ms * 1000000LL;
+    timer->ticks_needs = (uint64_t)ape_max(ms, 0) * 1000000LL;
     timer->schedule    = monotonic_time_ns() + timer->ticks_needs;
     timer->arg         = arg;
     timer->flags       = APE_TIMER_IS_PROTECTED;
+    timer->executing   = 0;
     timer->prev        = NULL;
+    timer->next        = NULL;
     timer->identifier  = timers->last_identifier;
-    timer->next        = timers->head;
     timer->clearfunc   = NULL;
+    timer->heap_index  = TIMER_NOT_IN_HEAP;
 
     timer->last_process = 0;
 
@@ -436,12 +666,14 @@ ape_timer_t *APE_timer_create(ape_global *ape_ctx, int ms,
     timer->stats.max       = 0;
     timer->stats.min       = 0;
 
-    if (timers->head != NULL) {
-        timers->head->prev = timer;
+    if (timers->processing) {
+        /* Not before the next ape_timers_process() */
+        pending_add(timers, timer);
+    } else {
+        heap_push(timers, timer);
     }
 
-    timers->head = timer;
-    APE_DEBUG("libapenetwork", "[Timers] Timer added %d %p\n", ms, timers->head);
+    APE_DEBUG("libapenetwork", "[Timers] Timer added %d %p\n", ms, timer);
     return timer;
 }
 

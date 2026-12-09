@@ -141,3 +141,290 @@ TEST(TimersNg, Interval)
     APE_destroy(g_ape);
 }
 
+
+#include <vector>
+#include <time.h>
+
+static uint64_t test_now_ns()
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+
+    return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
+}
+
+static int stop_loop(void *param)
+{
+    APE_loop_stop();
+
+    return 0;
+}
+
+struct order_timer {
+    std::vector<int> *order;
+    int ms;
+};
+
+static int order_cb(void *param)
+{
+    struct order_timer *t = (struct order_timer *)param;
+
+    t->order->push_back(t->ms);
+
+    return 0;
+}
+
+// The timers are executed by schedule, whatever the order they were created in
+TEST(TimersNg, Order)
+{
+    ape_global *g_ape = APE_init();
+    std::vector<int> order;
+    std::vector<order_timer> timers(300);
+
+    srand(42);
+
+    for (auto &t : timers) {
+        t.order = &order;
+        t.ms    = 1 + rand() % 40;
+
+        APE_timer_create(g_ape, t.ms, order_cb, &t);
+    }
+
+    APE_timer_create(g_ape, 80, stop_loop, NULL);
+
+    ape_running = 1;
+    APE_loop_run(g_ape);
+
+    ASSERT_EQ(order.size(), timers.size());
+
+    for (size_t i = 1; i < order.size(); i++) {
+        EXPECT_LE(order[i - 1], order[i]) << "at " << i;
+    }
+
+    APE_destroy(g_ape);
+}
+
+struct churn_state {
+    ape_global *ape;
+    std::vector<uint64_t> ids;
+    int fired;
+    int cleared;
+    int clearfunc;
+};
+
+static int churn_cleared(void *param)
+{
+    ((struct churn_state *)param)->clearfunc++;
+
+    return 0;
+}
+
+static int churn_cb(void *param)
+{
+    struct churn_state *st = (struct churn_state *)param;
+
+    st->fired++;
+
+    // Clear a random timer (maybe this one, maybe one already gone)
+    if (!st->ids.empty()) {
+        size_t idx = rand() % st->ids.size();
+
+        if (APE_timer_getbyid(st->ape, st->ids[idx]) != NULL) {
+            st->cleared++;
+        }
+
+        APE_timer_clearbyid(st->ape, st->ids[idx], 1);
+        st->ids.erase(st->ids.begin() + idx);
+    }
+
+    // And create one from the callback, sometimes
+    if (rand() % 3 == 0) {
+        ape_timer_t *timer
+            = APE_timer_create(st->ape, rand() % 10, churn_cb, st);
+
+        APE_timer_setclearfunc(timer, churn_cleared);
+        st->ids.push_back(APE_timer_getid(timer));
+    }
+
+    return rand() % 4 == 0 ? 0 : 1 + rand() % 5;
+}
+
+// Timers created, cleared and destroyed from callbacks : nothing is lost or freed twice
+TEST(TimersNg, Churn)
+{
+    struct churn_state st;
+    int created = 0;
+
+    st.ape     = APE_init();
+    st.fired   = 0;
+    st.cleared = 0;
+    st.clearfunc = 0;
+
+    srand(1234);
+
+    for (int i = 0; i < 500; i++) {
+        ape_timer_t *timer
+            = APE_timer_create(st.ape, rand() % 30, churn_cb, &st);
+
+        APE_timer_setclearfunc(timer, churn_cleared);
+        st.ids.push_back(APE_timer_getid(timer));
+        created++;
+    }
+
+    APE_timer_create(st.ape, 60, stop_loop, NULL);
+
+    ape_running = 1;
+    APE_loop_run(st.ape);
+
+    EXPECT_GT(st.fired, 500);
+    EXPECT_GT(st.cleared, 0);
+
+    uint64_t last = st.ape->timersng.last_identifier;
+
+    APE_destroy(st.ape);
+
+    // One clear function call per timer created (all but the one stopping the loop)
+    EXPECT_EQ((uint64_t)st.clearfunc, last - 1);
+}
+
+struct inpass_state {
+    ape_global *ape;
+    int outer;
+    int inner;
+    int inner_when_outer_returned;
+};
+
+static int inpass_inner(void *param)
+{
+    ((struct inpass_state *)param)->inner++;
+
+    return 0;
+}
+
+static int inpass_outer(void *param)
+{
+    struct inpass_state *st = (struct inpass_state *)param;
+
+    st->outer++;
+
+    // Already due, but must wait for the next ape_timers_process()
+    APE_timer_create(st->ape, 0, inpass_inner, st);
+
+    return 0;
+}
+
+TEST(TimersNg, CreatedDuringProcess)
+{
+    struct inpass_state st = { APE_init(), 0, 0, 0 };
+
+    APE_timer_create(st.ape, 0, inpass_outer, &st);
+
+    ape_timers_process(st.ape);
+
+    EXPECT_EQ(st.outer, 1);
+    EXPECT_EQ(st.inner, 0);
+
+    ape_timers_process(st.ape);
+
+    EXPECT_EQ(st.inner, 1);
+    EXPECT_EQ(st.ape->timersng.heap_len, 0u);
+    EXPECT_TRUE(st.ape->timersng.pending == NULL);
+
+    APE_destroy(st.ape);
+}
+
+struct self_state {
+    ape_global *ape;
+    ape_timer_t *timer;
+    int count;
+    int cleared;
+    int mode;
+};
+
+static int self_cleared(void *param)
+{
+    ((struct self_state *)param)->cleared++;
+
+    return 0;
+}
+
+static int self_cb(void *param)
+{
+    struct self_state *st = (struct self_state *)param;
+
+    st->count++;
+
+    if (st->mode == 0) {
+        APE_timer_clearbyid(st->ape, APE_timer_getid(st->timer), 1);
+    } else {
+        APE_timer_destroy(st->ape, st->timer);
+    }
+
+    // Still asks to be called again
+    return 1;
+}
+
+// A timer clearing or destroying itself from its callback
+TEST(TimersNg, ClearItself)
+{
+    for (int mode = 0; mode < 2; mode++) {
+        struct self_state st = { APE_init(), NULL, 0, 0, mode };
+
+        st.timer = APE_timer_create(st.ape, 1, self_cb, &st);
+        APE_timer_setclearfunc(st.timer, self_cleared);
+
+        APE_timer_create(st.ape, 20, stop_loop, NULL);
+
+        ape_running = 1;
+        APE_loop_run(st.ape);
+
+        EXPECT_EQ(st.count, 1);
+        EXPECT_EQ(st.cleared, 1);
+
+        APE_destroy(st.ape);
+    }
+}
+
+struct interval_state {
+    uint64_t start;
+    std::vector<uint64_t> times;
+};
+
+static int interval_cb(void *param)
+{
+    struct interval_state *st = (struct interval_state *)param;
+
+    st->times.push_back(test_now_ns() - st->start);
+
+    // Some work : the next call must not be delayed by it
+    struct timespec ts = { 0, 1500000 };
+    nanosleep(&ts, NULL);
+
+    return st->times.size() == 20 ? 0 : 5;
+}
+
+// An interval doesn't drift, and a timer is on time to a fraction of a millisecond
+TEST(TimersNg, IntervalWithoutDrift)
+{
+    ape_global *g_ape = APE_init();
+    struct interval_state st;
+
+    st.start = test_now_ns();
+
+    APE_timer_create(g_ape, 5, interval_cb, &st);
+    APE_timer_create(g_ape, 130, stop_loop, NULL);
+
+    ape_running = 1;
+    APE_loop_run(g_ape);
+
+    ASSERT_EQ(st.times.size(), 20u);
+
+    // 20 calls of 1.5ms every 5ms : the last one 100ms after the start. It was 130ms
+    // when the interval was counted from the call (some margin for a busy machine)
+    double last = st.times.back() / 1000000.;
+
+    EXPECT_GT(last, 99.5);
+    EXPECT_LT(last, 115.);
+
+    APE_destroy(g_ape);
+}
