@@ -679,6 +679,8 @@ int ape_socket_destroy(ape_socket *socket)
 }
 
 #ifndef __WIN32
+#define APE_SENDFILE_CHUNK_SIZE 65536
+
 int APE_sendfile(ape_socket *socket, const char *file)
 {
     int fd;
@@ -692,6 +694,41 @@ int APE_sendfile(ape_socket *socket, const char *file)
     if ((fd = open(file, O_RDONLY)) == -1) {
         APE_ERROR("libapenetwork", "[Socket] Failed to open %s - %s\n", file, strerror(errno));
         return 0;
+    }
+
+    if (APE_SOCKET_ISSECURE(socket) || APE_SOCKET_IS_LZ4(socket, tx)) {
+        /*
+            sendfile() writes on the descriptor : the file would be sent in
+            clear in the middle of the TLS (or compressed) stream. Send its
+            content like any other data.
+        */
+        for (;;) {
+            unsigned char *chunk = malloc(APE_SENDFILE_CHUNK_SIZE);
+            ssize_t nread;
+
+            if (chunk == NULL) {
+                break;
+            }
+
+            do {
+                nread = read(fd, chunk, APE_SENDFILE_CHUNK_SIZE);
+            } while (nread == -1 && errno == EINTR);
+
+            if (nread <= 0) {
+                free(chunk);
+                break;
+            }
+
+            /* The socket releases |chunk|, even when it fails */
+            if (APE_socket_write(socket, chunk, nread, APE_DATA_AUTORELEASE)
+                == -1) {
+                break;
+            }
+        }
+
+        close(fd);
+
+        return 1;
     }
 
     if ((socket->states.flags & APE_SOCKET_WOULD_BLOCK)
@@ -903,7 +940,7 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
             }
 
             t_bytes += n;
-            r_bytes -= ape_min(n, 0);
+            r_bytes -= n;
         }
 
     }

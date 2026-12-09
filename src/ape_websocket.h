@@ -10,6 +10,9 @@
 #include "ape_common.h"
 #include "ape_socket.h"
 
+/* Biggest payload accepted in a frame : its size is given by the other end */
+#define APE_WS_MAX_PAYLOAD_SIZE (64 * 1024 * 1024)
+
 typedef enum {
     WS_STEP_KEY,
     WS_STEP_START,

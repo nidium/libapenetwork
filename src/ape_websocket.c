@@ -191,6 +191,50 @@ static void ape_ws_reset_frame_state(websocket_state *websocket)
     }
 }
 
+/*
+    The frame can't be accepted : close the connection and ignore what
+    the other end still sends.
+*/
+static int ape_ws_refuse_frame(websocket_state *websocket)
+{
+    ape_ws_close(websocket);
+
+    if (websocket->data) {
+        free(websocket->data);
+        websocket->data = NULL;
+    }
+
+    websocket->step = WS_STEP_END;
+
+    return 0;
+}
+
+static int ape_ws_process_end_message(websocket_state *websocket);
+
+/*
+    The length of the payload is known : check it and go to the next step.
+    Returns 0 if nothing more must be processed.
+*/
+static int ape_ws_length_done(websocket_state *websocket)
+{
+    if (websocket->frame_payload.extended_length > APE_WS_MAX_PAYLOAD_SIZE) {
+        return ape_ws_refuse_frame(websocket);
+    }
+
+    websocket->step = websocket->mask ? WS_STEP_KEY : WS_STEP_DATA;
+
+    /* "no application data" (with a mask, checked once the key is read) */
+    if (!websocket->mask && !websocket->frame_payload.extended_length) {
+        if (!ape_ws_process_end_message(websocket)) {
+            return 0;
+        }
+
+        websocket->frame_pos = -1;
+    }
+
+    return 1;
+}
+
 static int ape_ws_process_end_message(websocket_state *websocket)
 {
     unsigned char opcode = websocket->frame_payload.start & 0x0F;
@@ -276,18 +320,9 @@ void ape_ws_process_frame(websocket_state *websocket, const char *buf,
                         /* We have the actual length */
                         websocket->frame_payload.extended_length
                             = *pData & 0x7F;
-                        websocket->step
-                            = websocket->mask ? WS_STEP_KEY : WS_STEP_DATA;
 
-                        /* "no application data" */
-                        if (!websocket->mask
-                            && !websocket->frame_payload.extended_length) {
-
-                            if (!ape_ws_process_end_message(websocket)) {
-                                return;
-                            }
-
-                            websocket->frame_pos = -1;
+                        if (!ape_ws_length_done(websocket)) {
+                            return;
                         }
 
                         break;
@@ -303,8 +338,9 @@ void ape_ws_process_frame(websocket_state *websocket, const char *buf,
                     websocket->frame_payload.extended_length
                         = ntohs(websocket->frame_payload.short_length);
 
-                    websocket->step
-                        = websocket->mask ? WS_STEP_KEY : WS_STEP_DATA;
+                    if (!ape_ws_length_done(websocket)) {
+                        return;
+                    }
                 }
                 break;
             case WS_STEP_EXTENDED_LENGTH:
@@ -314,11 +350,19 @@ void ape_ws_process_frame(websocket_state *websocket, const char *buf,
 
                 if (websocket->frame_pos == 9) {
 
+                    /* The 4 upper bytes of the length must be 0 */
+                    if ((websocket->frame_payload.extended_length
+                         & 0xFFFFFFFFULL) != 0) {
+                        (void)ape_ws_refuse_frame(websocket);
+                        return;
+                    }
+
                     websocket->frame_payload.extended_length
                         = ntohl(websocket->frame_payload.extended_length >> 32);
 
-                    websocket->step
-                        = websocket->mask ? WS_STEP_KEY : WS_STEP_DATA;
+                    if (!ape_ws_length_done(websocket)) {
+                        return;
+                    }
                 }
                 break;
             case WS_STEP_DATA:
@@ -326,6 +370,11 @@ void ape_ws_process_frame(websocket_state *websocket, const char *buf,
                     websocket->data = (unsigned char *)malloc(
                         sizeof(char) * websocket->frame_payload.extended_length
                         + 1);
+
+                    if (websocket->data == NULL) {
+                        (void)ape_ws_refuse_frame(websocket);
+                        return;
+                    }
                 }
 
                 websocket->data[websocket->data_inkey]
