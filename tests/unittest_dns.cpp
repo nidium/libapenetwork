@@ -53,8 +53,9 @@ TEST(DNS, Resolve)
     g_ape = APE_init();
 
     ape_running = g_ape->is_running = 1;
-    dns_state = ape_gethostbyname("nidium.com", shutdown_loop_on_resolve,
-                                  (void *)"195.154.184.149", g_ape);
+    // A name that doesn't depend on the network : it's in the hosts file
+    dns_state = ape_gethostbyname("localhost", shutdown_loop_on_resolve,
+                                  (void *)"127.0.0.1", g_ape);
     APE_loop_run(g_ape);
 
     ape_running = g_ape->is_running = 1;
