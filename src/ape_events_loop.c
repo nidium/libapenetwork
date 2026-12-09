@@ -27,11 +27,35 @@ void APE_loop_stop()
 */
 #define APE_WAKEUP_POLL_INTERVAL_MS 8
 
-void APE_loop_set_wakeup_callback(ape_global *ape,
-                                  ape_wakeup_callback_t callback, void *arg)
+int APE_loop_add_wakeup_callback(ape_global *ape,
+                                 ape_wakeup_callback_t callback, void *arg)
 {
-    ape->wakeup.callback = callback;
-    ape->wakeup.arg      = arg;
+    int i;
+
+    for (i = 0; i < APE_WAKEUP_CALLBACKS_MAX; i++) {
+        if (ape->wakeup.callbacks[i].callback == NULL) {
+            ape->wakeup.callbacks[i].callback = callback;
+            ape->wakeup.callbacks[i].arg      = arg;
+
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+void APE_loop_remove_wakeup_callback(ape_global *ape,
+                                     ape_wakeup_callback_t callback, void *arg)
+{
+    int i;
+
+    for (i = 0; i < APE_WAKEUP_CALLBACKS_MAX; i++) {
+        if (ape->wakeup.callbacks[i].callback == callback
+            && ape->wakeup.callbacks[i].arg == arg) {
+            ape->wakeup.callbacks[i].callback = NULL;
+            ape->wakeup.callbacks[i].arg      = NULL;
+        }
+    }
 }
 
 void APE_loop_wakeup(ape_global *ape)
@@ -181,9 +205,14 @@ event_loop:
             The flag is cleared before the callback runs : a wake up asked
             while it runs gives another call.
         */
-        if (__atomic_exchange_n(&ape->wakeup.pending, 0, __ATOMIC_SEQ_CST)
-            && ape->wakeup.callback) {
-            ape->wakeup.callback(ape, ape->wakeup.arg);
+        if (__atomic_exchange_n(&ape->wakeup.pending, 0, __ATOMIC_SEQ_CST)) {
+            for (i = 0; i < APE_WAKEUP_CALLBACKS_MAX; i++) {
+                /* A callback can remove itself, or another one */
+                if (ape->wakeup.callbacks[i].callback) {
+                    ape->wakeup.callbacks[i].callback(
+                        ape, ape->wakeup.callbacks[i].arg);
+                }
+            }
         }
 
         nexttimeout = ape_timers_process_ns(ape);

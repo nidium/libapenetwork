@@ -64,9 +64,7 @@ ape_global *APE_init()
     ape->ctx          = NULL;
     ape->kill_handler = NULL;
 
-    ape->wakeup.callback = NULL;
-    ape->wakeup.arg      = NULL;
-    ape->wakeup.pending  = 0;
+    memset(&ape->wakeup, 0, sizeof(ape->wakeup));
 
     ape_dns_init(ape);
 

@@ -21,6 +21,8 @@
 
 #include "port/POSIX.h"
 
+#define APE_WAKEUP_CALLBACKS_MAX 8
+
 #ifndef APE_TIMER_RESOLUTION
 #define APE_TIMER_RESOLUTION 8 /* ms */
 #endif
@@ -70,8 +72,10 @@ struct _ape_global {
 
     /* See APE_loop_wakeup() */
     struct {
-        void (*callback)(struct _ape_global *ape, void *arg);
-        void *arg;
+        struct {
+            void (*callback)(struct _ape_global *ape, void *arg);
+            void *arg;
+        } callbacks[APE_WAKEUP_CALLBACKS_MAX];
         int pending; /* atomic */
     } wakeup;
 

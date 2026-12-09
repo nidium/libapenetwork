@@ -109,7 +109,7 @@ TEST(Events, WakeupFromThread)
 
     EXPECT_TRUE(test.ape->events.wakeup != NULL);
 
-    APE_loop_set_wakeup_callback(test.ape, wakeup_callback, &test);
+    APE_loop_add_wakeup_callback(test.ape, wakeup_callback, &test);
     APE_timer_create(test.ape, 5000, wakeup_timeout, &test);
 
     uint64_t start = wakeup_now_ms();
@@ -134,7 +134,7 @@ TEST(Events, WakeupBeforeTheLoop)
 
     ape_running = 1;
 
-    APE_loop_set_wakeup_callback(test.ape, wakeup_callback, &test);
+    APE_loop_add_wakeup_callback(test.ape, wakeup_callback, &test);
     APE_timer_create(test.ape, 5000, wakeup_timeout, &test);
 
     APE_loop_wakeup(test.ape);
@@ -157,7 +157,7 @@ TEST(Events, WakeupFromTheCallback)
 
     ape_running = 1;
 
-    APE_loop_set_wakeup_callback(test.ape, wakeup_callback, &test);
+    APE_loop_add_wakeup_callback(test.ape, wakeup_callback, &test);
     APE_timer_create(test.ape, 5000, wakeup_timeout, &test);
 
     APE_loop_wakeup(test.ape);
@@ -170,3 +170,63 @@ TEST(Events, WakeupFromTheCallback)
     APE_destroy(test.ape);
 }
 // }}}
+
+struct wakeup_many {
+    ape_global *ape;
+    int first;
+    int second;
+};
+
+static void wakeup_first(ape_global *ape, void *arg);
+
+static void wakeup_second(ape_global *ape, void *arg)
+{
+    struct wakeup_many *test = (struct wakeup_many *)arg;
+
+    test->second++;
+
+    if (test->second == 1) {
+        // The first one is not called anymore
+        APE_loop_remove_wakeup_callback(ape, wakeup_first, test);
+        APE_loop_wakeup(ape);
+    } else {
+        APE_loop_stop();
+    }
+}
+
+static void wakeup_first(ape_global *ape, void *arg)
+{
+    ((struct wakeup_many *)arg)->first++;
+}
+
+// Several callbacks : all are called, until they are removed
+TEST(Events, WakeupCallbacks)
+{
+    struct wakeup_many test = { APE_init(), 0, 0 };
+    struct wakeup_test timeout = { test.ape, 0, 0, 0, 0 };
+
+    ape_running = 1;
+
+    EXPECT_EQ(APE_loop_add_wakeup_callback(test.ape, wakeup_first, &test), 1);
+    EXPECT_EQ(APE_loop_add_wakeup_callback(test.ape, wakeup_second, &test), 1);
+    APE_timer_create(test.ape, 5000, wakeup_timeout, &timeout);
+
+    APE_loop_wakeup(test.ape);
+    APE_loop_run(test.ape);
+
+    EXPECT_EQ(test.first, 1);
+    EXPECT_EQ(test.second, 2);
+    EXPECT_EQ(timeout.timedout, 0);
+
+    // No more room after APE_WAKEUP_CALLBACKS_MAX
+    int added = 0;
+
+    for (int i = 0; i < APE_WAKEUP_CALLBACKS_MAX + 2; i++) {
+        added += APE_loop_add_wakeup_callback(test.ape, wakeup_first, &added);
+    }
+
+    EXPECT_EQ(added, APE_WAKEUP_CALLBACKS_MAX - 1);
+
+    ape_running = 1;
+    APE_destroy(test.ape);
+}
