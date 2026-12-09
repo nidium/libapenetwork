@@ -64,6 +64,8 @@ struct _ape_global {
             size_t size;
             size_t used;
         } sockets;
+        /* Runs while queries are pending, to handle their timeouts */
+        void *timer;
     } dns;
 
     ape_timers timersng;

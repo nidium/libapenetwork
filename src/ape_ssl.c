@@ -30,11 +30,8 @@ static const char *ca_files[] = {
 
 void ape_ssl_library_init()
 {
-     OPENSSL_init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS
-                          | OPENSSL_INIT_LOAD_CRYPTO_STRINGS
-                          | OPENSSL_INIT_ADD_ALL_CIPHERS
-                          | OPENSSL_INIT_ADD_ALL_DIGESTS,
-                      NULL);
+    /* The default settings load the error strings, the ciphers and digests */
+    OPENSSL_init_ssl(0, NULL);
 }
 
 void ape_ssl_library_destroy()
@@ -49,7 +46,7 @@ static void ape_ssl_info_callback(const SSL *s, int where, int ret)
 ape_ssl_t *ape_ssl_init_ctx(const char *cert, const char *key)
 {
     ape_ssl_t *ssl = NULL;
-    SSL_CTX *ctx   = SSL_CTX_new(SSLv23_server_method());
+    SSL_CTX *ctx   = SSL_CTX_new(TLS_server_method());
 
     if (ctx == NULL) {
         APE_ERROR("libapenetwork", "[SSL] Failed to init SSL ctx\n");
@@ -61,7 +58,7 @@ ape_ssl_t *ape_ssl_init_ctx(const char *cert, const char *key)
     ssl->con = NULL;
     SSL_CTX_set_info_callback(ssl->ctx, ape_ssl_info_callback);
     SSL_CTX_set_options(ssl->ctx, SSL_OP_ALL);
-    SSL_CTX_set_default_read_ahead(ssl->ctx, 1);
+    SSL_CTX_set_read_ahead(ssl->ctx, 1);
 
     /* see APE_socket_write() ape_socket.c */
     SSL_CTX_set_mode(ssl->ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
@@ -138,14 +135,14 @@ static void ape_ssl_load_authorities(SSL_CTX *ctx)
 ape_ssl_t *ape_ssl_init_global_client_ctx()
 {
     ape_ssl_t *ssl = NULL;
-    SSL_CTX *ctx   = SSL_CTX_new(SSLv23_client_method());
+    SSL_CTX *ctx   = SSL_CTX_new(TLS_client_method());
 
     ssl      = malloc(sizeof(*ssl));
     ssl->ctx = ctx;
     ssl->con = NULL;
 
     SSL_CTX_set_options(ssl->ctx, SSL_OP_ALL);
-    SSL_CTX_set_default_read_ahead(ssl->ctx, 1);
+    SSL_CTX_set_read_ahead(ssl->ctx, 1);
 
     /* see APE_socket_write() ape_socket.c */
     SSL_CTX_set_mode(ssl->ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);

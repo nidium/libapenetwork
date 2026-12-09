@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <sys/uio.h>
 #include <openssl/err.h>
+#include <openssl/ssl.h>
 #else
 #include <io.h>
 #include <malloc.h>
@@ -240,7 +241,7 @@ int APE_socket_setTimeout(ape_socket *socket, sockopt_t secs)
 #endif
 #ifdef TCP_KEEPCNT
     sockopt_t kepcnt = 3;
-    if (setsockopt(socket->s.fd, IPPROTO_TCP, TCP_KEEPINTVL, &kepcnt,
+    if (setsockopt(socket->s.fd, IPPROTO_TCP, TCP_KEEPCNT, &kepcnt,
                    sizeof(kepcnt))
         == -1) {
         APE_ERROR("libapenetwork",
@@ -460,6 +461,14 @@ int APE_socket_connect(ape_socket *socket, uint16_t port,
     socket->dns_state
         = ape_gethostbyname(remote_ip_host, ape_socket_connect_ready_to_connect,
                             socket, socket->ape);
+
+    /*
+        The callback can be executed right away (IP address, name in
+        /etc/hosts...) and fail : the socket is then closed, and freed later.
+    */
+    if (socket->states.state == APE_SOCKET_ST_OFFLINE) {
+        return -1;
+    }
 
 #else
     return ape_socket_connect_ready_to_connect(remote_ip_host, socket, 0);

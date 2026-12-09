@@ -9,7 +9,9 @@
 
 
 
-#include <openssl/ssl.h>
+/* Don't expose the headers of OpenSSL to everything including this one */
+typedef struct ssl_ctx_st SSL_CTX;
+typedef struct ssl_st SSL;
 
 #ifdef __cplusplus
 extern "C" {

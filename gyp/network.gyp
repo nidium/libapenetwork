@@ -9,7 +9,7 @@
         'direct_dependent_settings': {
             'include_dirs': [
                 '../src/',
-                '<(third_party_path)/c-ares/',
+                '<(third_party_path)/c-ares/include/',
                 '<(third_party_path)/openssl/include/',
                 '<(third_party_path)/zlib/',
             ],
@@ -23,7 +23,7 @@
             ],
 
             'defines': [
-                'OPENSSL_API_COMPAT=0x10100000L',
+                'OPENSSL_NO_DEPRECATED',
                 'CARES_STATICLIB',
                 'FD_SETSIZE=2048',
                 '_GNU_SOURCE'

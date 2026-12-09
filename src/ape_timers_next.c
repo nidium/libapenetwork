@@ -285,7 +285,9 @@ static void process_async(ape_timers *timers)
         ape_timer_async_t *ctmp = cur->next;
 
         cur->callback(cur->arg);
-        cur->clearfunc(cur->arg);
+        if (cur->clearfunc) {
+            cur->clearfunc(cur->arg);
+        }
 
         free(cur);
         cur = ctmp;
@@ -369,7 +371,9 @@ static void del_async_all(ape_timers *timers)
 
     while (async != NULL) {
         ape_timer_async_t *tmp = async->next;
-        async->clearfunc(async->arg);
+        if (async->clearfunc) {
+            async->clearfunc(async->arg);
+        }
         free(async);
 
         async = tmp;
@@ -443,6 +447,37 @@ ape_timer_async_t *APE_async(ape_global *ape_ctx, APE_timer_callback_t cb,
     timers->head_async = async;
 
     return async;
+}
+
+/* Cancel an async that has not been executed yet */
+void APE_async_destroy(ape_global *ape_ctx, ape_timer_async_t *async)
+{
+    ape_timers *timers      = &ape_ctx->timersng;
+    ape_timer_async_t *cur  = timers->head_async;
+    ape_timer_async_t *prev = NULL;
+
+    if (async == NULL) {
+        return;
+    }
+
+    while (cur != NULL) {
+        if (cur == async) {
+            if (prev == NULL) {
+                timers->head_async = cur->next;
+            } else {
+                prev->next = cur->next;
+            }
+
+            if (cur->clearfunc) {
+                cur->clearfunc(cur->arg);
+            }
+
+            free(cur);
+            return;
+        }
+        prev = cur;
+        cur  = cur->next;
+    }
 }
 
 ape_timer_t *APE_timer_create(ape_global *ape_ctx, int ms,
