@@ -19,9 +19,6 @@
 #include <fcntl.h>
 #include <ares.h>
 
-#ifdef _WIN32
-#include <WinSock2.h>
-#endif
 
 #include <pthread.h>
 
@@ -41,21 +38,7 @@ ape_global *APE_init()
     ape_global *ape;
     struct _fdevent *fdev;
 
-#ifndef __WIN32
     signal(SIGPIPE, SIG_IGN);
-#else
-    WORD wVersionRequested;
-    WSADATA wsaData;
-    int err;
-
-    wVersionRequested = MAKEWORD(2, 2);
-
-    err = WSAStartup(wVersionRequested, &wsaData);
-    if (err != 0) {
-        printf("[Error] WSA failed\n");
-        return NULL;
-    }
-#endif
 
     if ((ape = malloc(sizeof(*ape))) == NULL) return NULL;
     fdev          = &ape->events;
@@ -65,9 +48,6 @@ ape_global *APE_init()
 #endif
 #ifdef USE_KQUEUE_HANDLER
     fdev->handler = EVENT_KQUEUE;
-#endif
-#ifdef USE_SELECT_HANDLER
-    fdev->handler = EVENT_SELECT;
 #endif
 
     ape->is_running = 1;

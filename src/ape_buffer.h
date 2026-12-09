@@ -11,7 +11,6 @@
 #include <sys/types.h>
 #include <stdint.h>
 
-#ifndef _WIN32
 #define APE_USE_ZLIB 1
 #include <zlib.h>
 
@@ -24,7 +23,6 @@ typedef struct {
     size_t pending_size;
     int flush : 1;
 } zbuffer;
-#endif
 
 typedef struct {
     unsigned char *data;

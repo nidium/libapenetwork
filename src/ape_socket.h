@@ -10,13 +10,8 @@
 #include "ape_common.h"
 #include "ape_buffer.h"
 #include "ape_pool.h"
-#include "ape_lz4.h"
+#include <lz4.h>
 
-#ifdef _WIN32
-#define ioctl ioctlsocket
-#define hstrerror(x) ""
-#include "port/windows.h"
-#else
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
@@ -24,7 +19,6 @@
 #include <sys/un.h>
 #include <arpa/inet.h>
 #include <netdb.h>
-#endif
 
 #define APE_SOCKET_BACKLOG 511
 
@@ -35,14 +29,6 @@
 #define APE_SOCKET_ISSECURE(socket) socket->SSL.issecure
 
 
-#ifdef __WIN32
-struct iovec
-{
-    unsigned long iov_len;
-    char *iov_base;
-};
-
-#endif
 
 /* TODO: TCP_NOPUSH  */
 
@@ -162,14 +148,14 @@ struct _ape_socket
     {
         struct
         {
-            APE_LZ4_stream_t *ctx;
+            LZ4_stream_t *ctx;
             char *cmp_buffer;
             char *dict_buffer;
         } tx;
 
         struct
         {
-            APE_LZ4_streamDecode_t *ctx;
+            LZ4_streamDecode_t *ctx;
             struct
             {
                 char *data;

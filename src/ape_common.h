@@ -14,20 +14,12 @@
 #define USE_EPOLL_HANDLER
 #elif defined(__APPLE__)
 #define USE_KQUEUE_HANDLER
-#elif defined(_MSC_VER)
-#define USE_SELECT_HANDLER
-#define __WIN32
 #else
 #error "No suitable IO handler found"
 #endif
 #endif
 
-#ifdef _WIN32
-#include "port/windows.h"
-#include <winsock2.h>
-#else
 #include "port/POSIX.h"
-#endif
 
 #ifndef APE_TIMER_RESOLUTION
 #define APE_TIMER_RESOLUTION 8 /* ms */

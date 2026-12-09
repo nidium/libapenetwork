@@ -10,9 +10,7 @@
 
 #include <stdlib.h>
 #include <stdio.h>
-#ifndef _WIN32
 #include <unistd.h>
-#endif
 
 #define APE_DEFAULT_EVENTS_SIZE 32
 
@@ -74,9 +72,6 @@ static unsigned int _nextpoweroftwo(unsigned int v)
 
 void events_shrink(struct _fdevent *ev)
 {
-#ifdef _WIN32
-    return;
-#endif
     int curmem = ev->basemem;
 
     if (curmem == APE_DEFAULT_EVENTS_SIZE) {
@@ -146,9 +141,6 @@ int events_init(ape_global *ape)
         case EVENT_KQUEUE:
             return event_kqueue_init(&ape->events);
             break;
-        case EVENT_SELECT:
-            return event_select_init(&ape->events);
-            break;
         case EVENT_UNKNOWN:
         case EVENT_DEVPOLL:
         case EVENT_POLL:
@@ -175,11 +167,9 @@ void events_destroy(struct _fdevent *ev)
     ev->wakeup          = NULL;
     ev->wakeup_ack      = NULL;
 
-#ifndef _WIN32
     if (ev->wakeup_evd.fd != -1) {
         close(ev->wakeup_evd.fd);
         ev->wakeup_evd.fd = -1;
     }
-#endif
 }
 

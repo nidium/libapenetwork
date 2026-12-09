@@ -4,16 +4,10 @@
    that can be found in the LICENSE file.
 */
 
-#ifdef _WIN32
-#include <ares.h>
-#include <io.h>
-#include <winsock2.h>
-#else
 #include "ares.h"
 #include <netdb.h>
 #include <unistd.h>
 #include <arpa/inet.h>
-#endif
 
 #include <stdlib.h>
 #include <string.h>

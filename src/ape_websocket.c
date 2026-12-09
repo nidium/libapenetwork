@@ -5,17 +5,16 @@
 */
 
 #include "ape_websocket.h"
-#include "ape_sha1.h"
-#include "ape_base64.h"
 
 #include "ape_socket.h"
 
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#ifndef _WIN32
 #include <arpa/inet.h>
-#endif
+
+#include <openssl/evp.h>
+#include <openssl/sha.h>
 
 #define WS_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -65,9 +64,14 @@ char *ape_ws_compute_key(const char *key, unsigned int key_len)
     memcpy(out, key, key_len);
     memcpy(out + key_len, WS_GUID, sizeof(WS_GUID) - 1);
 
-    sha1_csum((unsigned char *)out, (sizeof(WS_GUID) - 1) + key_len, digest);
+    SHA1((unsigned char *)out, (sizeof(WS_GUID) - 1) + key_len, digest);
 
-    b64 = base64_encode(digest, 20);
+    /* 28 characters for 20 bytes, and the final 0 */
+    if ((b64 = malloc(32)) == NULL) {
+        return NULL;
+    }
+
+    EVP_EncodeBlock((unsigned char *)b64, digest, sizeof(digest));
 
     return b64; /* must be released */
 }

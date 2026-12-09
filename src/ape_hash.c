@@ -8,11 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
-#ifndef _WIN32
 #include <unistd.h>
-#else
-#include "port/windows.h"
-#endif
 
 #include "ape_hash.h"
 
@@ -24,16 +20,6 @@
 
 extern unsigned long _ape_seed;
 
-#if 0
-uint64_t uniqid(const char *seed_key, int len)
-{
-    struct timeval tseed;
-
-    gettimeofday(&tseed, NULL);
-
-    //return hash(seed_key, len, (tseed.tv_sec & 0x00FFFFFF) | tseed.tv_usec);
-}
-#endif
 
 uint32_t ape_hash_str(const void *key, int len, int max)
 {

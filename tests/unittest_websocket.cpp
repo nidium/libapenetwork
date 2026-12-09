@@ -93,8 +93,22 @@ TEST(Websocket, FrameTooBig)
 }
 
 /*
-//@TODO: ape_ws_compute_key
 //@TODO: ape_ws_write
 //@TODO: void ape_ws_ping(websocket_state *state)
 */
 
+
+// The example of RFC 6455
+TEST(Websocket, ComputeKey)
+{
+    const char *key = "dGhlIHNhbXBsZSBub25jZQ==";
+    char *accept = ape_ws_compute_key(key, strlen(key));
+
+    ASSERT_TRUE(accept != NULL);
+    EXPECT_STREQ(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    free(accept);
+
+    // Keys are 24 characters : a longer one is refused
+    EXPECT_TRUE(ape_ws_compute_key("0123456789012345678901234567890123", 34) == NULL);
+}

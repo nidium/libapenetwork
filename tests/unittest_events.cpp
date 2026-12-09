@@ -21,7 +21,6 @@
 //@TODO: void events_setsize(struct _fdevent *ev, int size);
 //@TODO: int event_kqueue_init(struct _fdevent *ev);
 //@TODO: int event_epoll_init(struct _fdevent *ev);
-//@TODO: int event_select_init(struct _fdevent *ev);
 //@TODO: int events_revent(struct _fdevent *ev, int i);
 
 TEST(Events, Init)

@@ -10,26 +10,17 @@
 #include "ape_ssl.h"
 #include <stdint.h>
 #include <stdio.h>
-#ifndef _WIN32
 #include <sys/time.h>
 #include <unistd.h>
 #include <sys/uio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
-#else
-#include <io.h>
-#include <malloc.h>
-#endif
 #include <fcntl.h>
 #include <time.h>
 #include <errno.h>
 #include <stdlib.h>
 
-#ifdef _MSC_VER
-#include <ares.h>
-#else
 #include "ares.h"
-#endif
 
 #ifdef __linux__
 #include <sys/sendfile.h>
@@ -38,7 +29,7 @@
 #include <string.h>
 
 #define APE_LZ4_BLOCK_SIZE (1024 * 8)
-#define APE_LZ4_BLOCK_COMP_SIZE APE_LZ4_COMPRESSBOUND(APE_LZ4_BLOCK_SIZE)
+#define APE_LZ4_BLOCK_COMP_SIZE LZ4_COMPRESSBOUND(APE_LZ4_BLOCK_SIZE)
 #define APE_LZ4_BUFFER_SIZE (1024 * 16)
 
 #define APE_LZ4_DICT_BUFFER_SIZE (1024 * 64)
@@ -47,15 +38,6 @@ static int ape_socket_free(void *arg);
 static int ape_shutdown(ape_socket *socket, int rw);
 static int ape_socket_destroy_async(ape_socket *socket);
 
-#ifdef _MSC_VER
-long int writev(int fd, const struct iovec *vector, int count)
-{
-    DWORD sent;
-    int ret = WSASend(fd, (LPWSABUF)vector, count, &sent, 0, 0, 0);
-
-    return sent;
-}
-#endif
 
 /*
 Use only one syscall (ioctl) if FIONBIO is defined
@@ -106,13 +88,13 @@ ape_socket_release_data(unsigned char *data,
 void APE_socket_enable_lz4(ape_socket *socket, int rxtx)
 {
     if ((rxtx & APE_LZ4_COMPRESS_TX) && !socket->lz4.tx.ctx) {
-        socket->lz4.tx.ctx         = APE_LZ4_createStream();
+        socket->lz4.tx.ctx         = LZ4_createStream();
         socket->lz4.tx.cmp_buffer  = malloc(APE_LZ4_BUFFER_SIZE);
         socket->lz4.tx.dict_buffer = malloc(APE_LZ4_DICT_BUFFER_SIZE);
     }
 
     if ((rxtx & APE_LZ4_COMPRESS_RX) && !socket->lz4.rx.ctx) {
-        socket->lz4.rx.ctx              = APE_LZ4_createStreamDecode();
+        socket->lz4.rx.ctx              = LZ4_createStreamDecode();
         socket->lz4.rx.dict_buffer.data = malloc(APE_LZ4_DICT_BUFFER_SIZE);
         socket->lz4.rx.dict_buffer.pos  = 0;
 
@@ -129,13 +111,13 @@ static void ape_socket_free_lz4(ape_socket *socket)
 {
 
     if (socket->lz4.tx.ctx) {
-        APE_LZ4_freeStream(socket->lz4.tx.ctx);
+        LZ4_freeStream(socket->lz4.tx.ctx);
         free(socket->lz4.tx.cmp_buffer);
         free(socket->lz4.tx.dict_buffer);
     }
 
     if (socket->lz4.rx.ctx) {
-        APE_LZ4_freeStreamDecode(socket->lz4.rx.ctx);
+        LZ4_freeStreamDecode(socket->lz4.rx.ctx);
         free(socket->lz4.rx.dict_buffer.data);
         free(socket->lz4.rx.buffer.data);
     }
@@ -358,10 +340,6 @@ static int ape_socket_connect_ready_to_connect(const char *remote_ip, void *arg,
 #endif
 
     if (socket->states.proto == APE_SOCKET_PT_UNIX) {
-#ifdef _WIN32
-        APE_ERROR("libapenetwork", "[Socket] Unix socket are not supported on Windows\n");
-        return -1;
-#else
         struct sockaddr_un unixaddr;
 
         unixaddr.sun_family = AF_UNIX;
@@ -370,7 +348,6 @@ static int ape_socket_connect_ready_to_connect(const char *remote_ip, void *arg,
                ape_min(strlen(remote_ip), sizeof(unixaddr.sun_path) - 1));
 
         punaddr = (struct sockaddr *)&unixaddr;
-#endif
     } else {
 
         addr.sin_family      = AF_INET;
@@ -678,7 +655,6 @@ int ape_socket_destroy(ape_socket *socket)
     return 0;
 }
 
-#ifndef __WIN32
 #define APE_SENDFILE_CHUNK_SIZE 65536
 
 int APE_sendfile(ape_socket *socket, const char *file)
@@ -798,7 +774,6 @@ int APE_socket_writev(ape_socket *socket, const struct iovec *iov, int iovcnt)
 
     return 0;
 }
-#endif
 
 int APE_socket_write(ape_socket *socket, void *data, size_t len,
                      ape_socket_data_autorelease data_type)
@@ -883,7 +858,7 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
             int dst_pos = 0;
             for (int cur_block = 0; cur_block < number_of_blocks; cur_block++) {
 
-                int cmp_len = APE_LZ4_compress_fast_continue(
+                int cmp_len = LZ4_compress_fast_continue(
                     socket->lz4.tx.ctx,
                     /* src */ (char *)data + (cur_block * APE_LZ4_BLOCK_SIZE),
                     /* dst */ dst_cmp + dst_pos + sizeof(int),
@@ -907,7 +882,7 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
                 We can't keep track of our buffer.
                 Save it. (max 64KB)
             */
-            APE_LZ4_saveDict(socket->lz4.tx.ctx, socket->lz4.tx.dict_buffer,
+            LZ4_saveDict(socket->lz4.tx.ctx, socket->lz4.tx.dict_buffer,
                              APE_LZ4_DICT_BUFFER_SIZE);
 
             /*
@@ -1009,11 +984,7 @@ int ape_socket_do_jobs(ape_socket *socket)
     const unsigned int max_chunks = 1024;
 #endif
     ape_socket_jobs_t *job;
-#ifndef __WIN32
     struct iovec chunks[max_chunks];
-#else
-    struct iovec *chunks    = _alloca(sizeof(struct iovec) * max_chunks);
-#endif
     job = (ape_socket_jobs_t *)socket->jobs.head;
 
     while (job != NULL && (job->pool.flags & APE_SOCKET_JOB_ACTIVE)) {
@@ -1120,7 +1091,6 @@ int ape_socket_do_jobs(ape_socket *socket)
 
                 break;
             }
-#ifndef __WIN32
             case APE_SOCKET_JOB_SENDFILE: {
                 off_t nwrite = 4096;
 #if (defined(__APPLE__) || defined(__FREEBSD__))
@@ -1146,17 +1116,12 @@ int ape_socket_do_jobs(ape_socket *socket)
                     return 0;
                 }
 /* Job finished */
-#ifndef __WIN32
                 close(job->pool.ptr.fd);
-#else
-                _close(job->pool.ptr.fd);
-#endif
                 job->offset        = 0;
                 job->pool.ptr.data = NULL;
 
                 break;
             }
-#endif
 
             case APE_SOCKET_JOB_SHUTDOWN:
 
@@ -1230,12 +1195,6 @@ static int ape_socket_queue_data(ape_socket *socket, unsigned char *data,
     return 0;
 }
 
-#if 0
-static int ape_socket_queue_buffer(ape_socket *socket, buffer *b)
-{
-    return ape_socket_queue_data(socket, b->data, b->used, 0);
-}
-#endif
 
 void APE_socket_set_verify(ape_socket *socket, int verify)
 {
@@ -1454,7 +1413,7 @@ static int ape_socket_read_lz4_stream(ape_socket *socket)
             && socket->lz4.rx.current_block_size <= APE_LZ4_BLOCK_COMP_SIZE
             && pLen - buffer_pos >= socket->lz4.rx.current_block_size) {
 
-            int rc = APE_LZ4_decompress_safe_continue(
+            int rc = LZ4_decompress_safe_continue(
                 socket->lz4.rx.ctx,
                 /* src */ pData,
                 /* dst */ tmpBuf,
@@ -1489,7 +1448,7 @@ static int ape_socket_read_lz4_stream(ape_socket *socket)
                 socket->lz4.rx.dict_buffer.pos += rc;
             }
 
-            APE_LZ4_setStreamDecode(socket->lz4.rx.ctx,
+            LZ4_setStreamDecode(socket->lz4.rx.ctx,
                                     socket->lz4.rx.dict_buffer.data,
                                     socket->lz4.rx.dict_buffer.pos);
 

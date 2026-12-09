@@ -24,12 +24,6 @@ TEST(Array, Simple)
 
     array = NULL;
 
-#if 0
-    should NULL on 0
-    size = 0;
-    array = ape_array_new(size);
-    EXPECT_TRUE(array == NULL);
-#endif
 
     size  = 1;
     array = ape_array_new(size);
@@ -109,12 +103,6 @@ TEST(Array, cstr)
                                   strlen(ARRAY_TEST_KEY_1));
     EXPECT_TRUE(strcmp((char *)value->data, ARRAY_TEST_TEXT_1) == 0);
 
-#if 0
-    //should not find it if it is not there anymore
-    ape_array_delete(array, ARRAY_TEST_KEY_1, strlen(ARRAY_TEST_KEY_1));
-    value = ape_array_lookup_cstr(array, (char*)item->key->data, strlen(ARRAY_TEST_KEY_1));
-    EXPECT_TRUE(value == NULL);
-#endif
 
     ape_array_destroy(array);
 }

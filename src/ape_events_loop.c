@@ -10,9 +10,7 @@
 #include "ape_timers_next.h"
 #include "ape_events_loop.h"
 
-#ifndef __WIN32
 #include <sys/time.h>
-#endif
 #include <stdio.h>
 #include <stddef.h>
 

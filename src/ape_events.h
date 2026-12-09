@@ -15,14 +15,6 @@
 #ifdef USE_EPOLL_HANDLER
 #include <sys/epoll.h>
 #endif
-#ifdef USE_SELECT_HANDLER
-#ifndef _WIN32
-#include <sys/select.h>
-#endif
-#ifndef FD_SETSIZE
-#error "FD_SETSIZE NOT DEFINED"
-#endif
-#endif
 
 #include "ape_hash.h"
 
@@ -42,8 +34,7 @@ typedef enum {
     EVENT_EPOLL,   /* Linux */
     EVENT_KQUEUE,  /* BSD */
     EVENT_DEVPOLL, /* Solaris */
-    EVENT_POLL,    /* POSIX */
-    EVENT_SELECT   /* Generic (Windows) */
+    EVENT_POLL     /* POSIX */
 } fdevent_handler_t;
 
 typedef enum {
@@ -88,9 +79,6 @@ struct _fdevent {
 #elif defined USE_EPOLL_HANDLER
     struct epoll_event *events;
     int epoll_fd;
-#elif defined USE_SELECT_HANDLER
-    struct select_fdinfo_t **events; /* Pointers into fds */
-    ape_htable_t *fdhash;
 #endif
     int basemem;               /* Number of elements in events */
     int nfd;                   /* Number of managed file descriptor */
@@ -115,7 +103,6 @@ void events_setsize(struct _fdevent *ev, int size);
 
 int event_kqueue_init(struct _fdevent *ev);
 int event_epoll_init(struct _fdevent *ev);
-int event_select_init(struct _fdevent *ev);
 int events_revent(struct _fdevent *ev, int i);
 void events_destroy(struct _fdevent *ev);
 

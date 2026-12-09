@@ -7,7 +7,7 @@
 #   cmake -G Ninja -B build [-DAPENETWORK_UNIT_TESTS=ON]
 #   cmake --build build
 #
-# The including project can give c-ares, OpenSSL and zlib in a target named
+# The including project can give c-ares, OpenSSL, zlib and LZ4 in a target named
 # "apenetwork-deps" (and gtest in GTest::gtest_main). The ones of the system are used
 # otherwise.
 
@@ -21,28 +21,24 @@ if(NOT TARGET apenetwork-deps)
     find_package(ZLIB REQUIRED)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(CARES REQUIRED IMPORTED_TARGET libcares)
+    pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
     add_library(apenetwork-deps INTERFACE)
     target_link_libraries(apenetwork-deps INTERFACE
-        PkgConfig::CARES OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
+        PkgConfig::CARES PkgConfig::LZ4 OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
 endif()
 
 add_library(apenetwork STATIC
     src/ape_array.c
-    src/ape_base64.c
-    src/ape_blowfish.c
     src/ape_buffer.c
     src/ape_dns.c
     src/ape_event_epoll.c
     src/ape_event_kqueue.c
-    src/ape_event_select.c
     src/ape_events.c
     src/ape_events_loop.c
     src/ape_hash.c
     src/ape_log.c
-    src/ape_lz4.c
     src/ape_netlib.c
     src/ape_pool.c
-    src/ape_sha1.c
     src/ape_socket.c
     src/ape_ssl.c
     src/ape_timers_next.c
@@ -66,9 +62,6 @@ if(APENETWORK_UNIT_TESTS)
     add_executable(network-unittests
         tests/unittest_0.cpp
         tests/unittest_common.cpp
-        tests/unittest_base64.cpp
-        tests/unittest_blowfish.cpp
-        tests/unittest_sha1.cpp
         tests/unittest_buffer.cpp
         tests/unittest_pool.cpp
         tests/unittest_array.cpp
