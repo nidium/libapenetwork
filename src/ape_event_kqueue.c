@@ -117,6 +117,31 @@ static int event_kqueue_revent(struct _fdevent *ev, int i)
 }
 
 
+/* EVFILT_USER has its own identifiers, this isn't a file descriptor */
+#define APE_KQUEUE_WAKEUP_IDENT 0
+
+static int event_kqueue_add_wakeup(struct _fdevent *ev)
+{
+    struct kevent kev;
+
+    /* EV_CLEAR : reported once per trigger */
+    EV_SET(&kev, APE_KQUEUE_WAKEUP_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0,
+           &ev->wakeup_evd);
+
+    return kevent(ev->kq_fd, &kev, 1, NULL, 0, NULL);
+}
+
+/* Thread safe */
+static void event_kqueue_wakeup(struct _fdevent *ev)
+{
+    struct kevent kev;
+
+    EV_SET(&kev, APE_KQUEUE_WAKEUP_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0,
+           &ev->wakeup_evd);
+
+    kevent(ev->kq_fd, &kev, 1, NULL, 0, NULL);
+}
+
 static int event_kqueue_reload(struct _fdevent *ev)
 {
     int nfd;
@@ -128,6 +153,11 @@ static int event_kqueue_reload(struct _fdevent *ev)
     if ((ev->kq_fd = kqueue()) == -1) {
         return 0;
     }
+
+    if (ev->wakeup) {
+        event_kqueue_add_wakeup(ev);
+    }
+
     return 1;
 }
 
@@ -148,6 +178,10 @@ int event_kqueue_init(struct _fdevent *ev)
     ev->revent          = event_kqueue_revent;
     ev->reload          = event_kqueue_reload;
     ev->del             = NULL;
+
+    if (event_kqueue_add_wakeup(ev) != -1) {
+        ev->wakeup = event_kqueue_wakeup;
+    }
     ev->mod             = event_kqueue_mod;
 
 #ifdef DEBUG

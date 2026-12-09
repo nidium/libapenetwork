@@ -46,7 +46,11 @@ typedef enum {
     EVENT_SELECT   /* Generic (Windows) */
 } fdevent_handler_t;
 
-typedef enum { APE_EVENT_SOCKET, APE_EVENT_DELEGATE } ape_event_t;
+typedef enum {
+    APE_EVENT_SOCKET,
+    APE_EVENT_DELEGATE,
+    APE_EVENT_WAKEUP /* APE_loop_wakeup() was called */
+} ape_event_t;
 
 typedef struct {
     int fd;
@@ -67,6 +71,15 @@ struct _fdevent {
     int (*reload)(struct _fdevent *ev);
     void (*setsize)(struct _fdevent *ev, int size);
     ape_event_descriptor *(*get_current_evd)(struct _fdevent *, int idx);
+    /*
+        Make poll() return, from any thread : it then reports |wakeup_evd|.
+        NULL when the handler can't, the loop then polls for it.
+    */
+    void (*wakeup)(struct _fdevent *ev);
+    /* Called by the loop when |wakeup_evd| was reported (optional) */
+    void (*wakeup_ack)(struct _fdevent *ev);
+
+    ape_event_descriptor wakeup_evd;
 
 /* Specifics values */
 #ifdef USE_KQUEUE_HANDLER

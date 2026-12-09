@@ -17,6 +17,19 @@ extern "C" {
 void APE_loop_run(ape_global *ape);
 void APE_loop_stop();
 
+typedef void (*ape_wakeup_callback_t)(ape_global *ape, void *arg);
+
+/*
+    Ask the loop to call the wake up callback, as soon as possible if it's
+    waiting for events. This is the only function of the loop that can be
+    called from any thread.
+    The callback is called once on the thread of the loop, whatever the
+    number of calls made before it runs.
+*/
+void APE_loop_wakeup(ape_global *ape);
+void APE_loop_set_wakeup_callback(ape_global *ape,
+                                  ape_wakeup_callback_t callback, void *arg);
+
 #ifdef __cplusplus
 }
 #endif

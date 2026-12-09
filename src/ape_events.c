@@ -10,6 +10,9 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #define APE_DEFAULT_EVENTS_SIZE 32
 
@@ -131,6 +134,11 @@ int events_init(ape_global *ape)
     ape->events.basemem = APE_DEFAULT_EVENTS_SIZE;
     ape->events.nfd     = 0;
 
+    ape->events.wakeup          = NULL;
+    ape->events.wakeup_ack      = NULL;
+    ape->events.wakeup_evd.fd   = -1;
+    ape->events.wakeup_evd.type = APE_EVENT_WAKEUP;
+
     switch (ape->events.handler) {
         case EVENT_EPOLL:
             return event_epoll_init(&ape->events);
@@ -164,5 +172,14 @@ void events_destroy(struct _fdevent *ev)
     ev->reload          = NULL;
     ev->setsize         = NULL;
     ev->get_current_evd = NULL;
+    ev->wakeup          = NULL;
+    ev->wakeup_ack      = NULL;
+
+#ifndef _WIN32
+    if (ev->wakeup_evd.fd != -1) {
+        close(ev->wakeup_evd.fd);
+        ev->wakeup_evd.fd = -1;
+    }
+#endif
 }
 

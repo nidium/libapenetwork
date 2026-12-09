@@ -23,6 +23,31 @@ void APE_loop_stop()
     ape_running = 0;
 }
 
+/*
+    Without a handler able to interrupt its poll(), the loop looks at the
+    flag at this interval
+*/
+#define APE_WAKEUP_POLL_INTERVAL_MS 8
+
+void APE_loop_set_wakeup_callback(ape_global *ape,
+                                  ape_wakeup_callback_t callback, void *arg)
+{
+    ape->wakeup.callback = callback;
+    ape->wakeup.arg      = arg;
+}
+
+void APE_loop_wakeup(ape_global *ape)
+{
+    /* Already asked, and not handled yet : the loop is going to see it */
+    if (__atomic_exchange_n(&ape->wakeup.pending, 1, __ATOMIC_SEQ_CST)) {
+        return;
+    }
+
+    if (ape->events.wakeup) {
+        ape->events.wakeup(&ape->events);
+    }
+}
+
 void APE_loop_run(ape_global *ape)
 {
     int nfd, fd, bitev;
@@ -36,8 +61,14 @@ event_loop:
         int i;
 
         events_shrink(&ape->events);
+
+        if (ape->events.wakeup == NULL
+            && nexttimeout > APE_WAKEUP_POLL_INTERVAL_MS) {
+            nexttimeout = APE_WAKEUP_POLL_INTERVAL_MS;
+        }
+
         if ((nfd = events_poll(&ape->events, nexttimeout)) == -1) {
-            continue;
+            nfd = 0;
         }
 
         for (i = 0; i < nfd; i++) {
@@ -137,10 +168,25 @@ event_loop:
                                 ((struct _ape_fd_delegate *)evd)->data,
                                 ape); /* punning */
                     break;
+                case APE_EVENT_WAKEUP:
+                    if (ape->events.wakeup_ack) {
+                        ape->events.wakeup_ack(&ape->events);
+                    }
+                    break;
                 default:
                     break;
             }
         }
+
+        /*
+            The flag is cleared before the callback runs : a wake up asked
+            while it runs gives another call.
+        */
+        if (__atomic_exchange_n(&ape->wakeup.pending, 0, __ATOMIC_SEQ_CST)
+            && ape->wakeup.callback) {
+            ape->wakeup.callback(ape, ape->wakeup.arg);
+        }
+
         nexttimeout = ape_timers_process(ape);
     }
 

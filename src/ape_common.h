@@ -76,6 +76,13 @@ struct _ape_global {
 
     int (*kill_handler)(int code, struct _ape_global *ape);
 
+    /* See APE_loop_wakeup() */
+    struct {
+        void (*callback)(struct _ape_global *ape, void *arg);
+        void *arg;
+        int pending; /* atomic */
+    } wakeup;
+
     int urandom_fd;
     ape_logger_t logger;
 };
