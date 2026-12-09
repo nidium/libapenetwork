@@ -401,7 +401,10 @@ unsigned int MurmurHash2(const void *key, int len, unsigned int seed)
     const unsigned char *data = (const unsigned char *)key;
 
     while (len >= 4) {
-        unsigned int k = *(unsigned int *)data;
+        unsigned int k;
+
+        /* The key isn't always aligned */
+        memcpy(&k, data, sizeof(k));
 
         k *= m;
         k ^= k >> r;
