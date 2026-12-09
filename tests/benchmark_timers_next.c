@@ -47,7 +47,7 @@ int main(const int argc, const char **argv)
         exit(1);
     }
     printf("starting interval with %d with%s resolving\n", minTime, (resolve)?"":"out");
-    ape_gethostbyname("nidium.com", resolve_cb, NULL, g_ape);
+    ape_gethostbyname("example.com", resolve_cb, NULL, g_ape);
     if (resolve) {
         APE_timer_create(g_ape, minTime, interval_cb, &minTime);
     }
