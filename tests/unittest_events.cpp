@@ -38,19 +38,16 @@ TEST(Events, Init)
 
 
 // {{{ APE_loop_wakeup()
-#include <pthread.h>
-#include <unistd.h>
-#include <time.h>
+#include <chrono>
+#include <thread>
 
 #include <ape_events_loop.h>
 
 static uint64_t wakeup_now_ms()
 {
-    struct timespec ts;
-
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-
-    return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
 struct wakeup_test {
@@ -89,22 +86,16 @@ static int wakeup_timeout(void *arg)
     return 0;
 }
 
-static void *wakeup_thread(void *arg)
+static void wakeup_thread(struct wakeup_test *test)
 {
-    struct wakeup_test *test = (struct wakeup_test *)arg;
-
-    usleep(50 * 1000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     APE_loop_wakeup(test->ape);
-
-    return NULL;
 }
 
 // A thread interrupts a loop that has nothing to do before a long time
 TEST(Events, WakeupFromThread)
 {
     struct wakeup_test test = { APE_init(), 0, 0, 0, 0 };
-    pthread_t thread;
-
     ape_running = 1;
 
     EXPECT_TRUE(test.ape->events.wakeup != NULL);
@@ -114,9 +105,9 @@ TEST(Events, WakeupFromThread)
 
     uint64_t start = wakeup_now_ms();
 
-    pthread_create(&thread, NULL, wakeup_thread, &test);
+    std::thread thread(wakeup_thread, &test);
     APE_loop_run(test.ape);
-    pthread_join(thread, NULL);
+    thread.join();
 
     EXPECT_EQ(test.called, 1);
     EXPECT_EQ(test.timedout, 0);
