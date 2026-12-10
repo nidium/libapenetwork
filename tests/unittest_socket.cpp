@@ -83,6 +83,7 @@ TEST(Socket, Simple)
 }
 
 
+#include <chrono>
 #include <string>
 #include <vector>
 #ifndef _WIN32
@@ -228,4 +229,124 @@ TEST(Socket, CorkBigData)
     }
 
     EXPECT_TRUE(ordered);
+}
+
+struct run_sockets_test
+{
+    ape_socket *accepted;
+    int connected;
+    int other_connected;
+    int timer_ran;
+    std::string received;
+};
+
+static void run_sockets_accept(ape_socket *server,
+                               ape_socket *client,
+                               ape_global *ape,
+                               void *arg)
+{
+    ((struct run_sockets_test *)arg)->accepted = client;
+}
+
+static void run_sockets_read(ape_socket *client,
+                             const uint8_t *data,
+                             size_t len,
+                             ape_global *ape,
+                             void *arg)
+{
+    ((struct run_sockets_test *)arg)->received.append((const char *)data, len);
+}
+
+static void run_sockets_connected(ape_socket *s, ape_global *ape, void *arg)
+{
+    ((struct run_sockets_test *)arg)->connected = 1;
+    APE_socket_write(s, (void *)"ping", 4, APE_DATA_STATIC);
+}
+
+static void run_sockets_other_connected(ape_socket *s,
+                                        ape_global *ape,
+                                        void *arg)
+{
+    ((struct run_sockets_test *)arg)->other_connected = 1;
+}
+
+static int run_sockets_timer(void *arg)
+{
+    ((struct run_sockets_test *)arg)->timer_ran = 1;
+
+    return 0;
+}
+
+// Only the sockets given are handled : neither the timers nor the other sockets
+TEST(Socket, RunSockets)
+{
+    struct run_sockets_test t;
+    ape_global *g_ape = APE_init();
+    ape_socket *server, *client, *other, *otherclient;
+
+    t.accepted        = NULL;
+    t.connected       = 0;
+    t.other_connected = 0;
+    t.timer_ran       = 0;
+
+    server                       = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
+    server->callbacks.on_connect = run_sockets_accept;
+    server->callbacks.on_read    = run_sockets_read;
+    server->callbacks.arg        = &t;
+    ASSERT_NE(APE_socket_listen(server, 47321, "127.0.0.1", 0, 1), -1);
+
+    other = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
+    ASSERT_NE(APE_socket_listen(other, 47322, "127.0.0.1", 0, 1), -1);
+
+    client = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
+    client->callbacks.on_connected = run_sockets_connected;
+    client->callbacks.arg          = &t;
+    ASSERT_NE(APE_socket_connect(client, 47321, "127.0.0.1", 0), -1);
+
+    otherclient = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
+    otherclient->callbacks.on_connected = run_sockets_other_connected;
+    otherclient->callbacks.arg          = &t;
+    ASSERT_NE(APE_socket_connect(otherclient, 47322, "127.0.0.1", 0), -1);
+
+    APE_timer_create(g_ape, 1, run_sockets_timer, &t);
+
+    for (int i = 0; i < 100 && t.received.size() < 4; i++) {
+        ape_socket *sockets[3] = { server, client, t.accepted };
+
+        EXPECT_GE(APE_loop_run_sockets(g_ape, sockets, t.accepted ? 3 : 2, 50),
+                  0);
+    }
+
+    EXPECT_EQ(t.connected, 1);
+    EXPECT_TRUE(t.accepted != NULL);
+    EXPECT_EQ(t.received, "ping");
+
+    // The rest waited
+    EXPECT_EQ(t.timer_ran, 0);
+    EXPECT_EQ(t.other_connected, 0);
+
+    // Nothing to do : the time runs out
+    {
+        ape_socket *sockets[2] = { server, client };
+        auto start             = std::chrono::steady_clock::now();
+
+        EXPECT_EQ(APE_loop_run_sockets(g_ape, sockets, 2, 60), 0);
+        EXPECT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count(),
+                  40);
+    }
+
+    // No socket : nothing to wait for
+    EXPECT_EQ(APE_loop_run_sockets(g_ape, NULL, 0, 1000), 0);
+
+    // The loop then handles what waited
+    APE_timer_create(g_ape, 300, cork_stop, NULL);
+    ape_running = 1;
+    APE_loop_run(g_ape);
+
+    EXPECT_EQ(t.timer_ran, 1);
+    EXPECT_EQ(t.other_connected, 1);
+
+    APE_destroy(g_ape);
 }
