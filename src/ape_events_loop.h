@@ -17,6 +17,22 @@ extern "C" {
 void APE_loop_run(ape_global *ape);
 void APE_loop_stop();
 
+/*
+    A nested loop limited to some sockets (a debugger paused in a callback of
+    the loop talks with its client) : waits at most |timeout_ms| (-1 : no
+    limit) for the events of |sockets| and handles them as APE_loop_run()
+    does (accept for a server, read, write what waits, connection). Nothing
+    else runs : the timers, the other sockets, the wake up callbacks wait for
+    the loop. The sockets that are closed are skipped.
+
+    Returns the number of sockets that had events (0 : the time ran out),
+    -1 on error.
+*/
+int APE_loop_run_sockets(ape_global *ape,
+                         struct _ape_socket **sockets,
+                         int count,
+                         int timeout_ms);
+
 typedef void (*ape_wakeup_callback_t)(ape_global *ape, void *arg);
 
 /*
