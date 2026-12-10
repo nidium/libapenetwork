@@ -299,8 +299,18 @@ int APE_socket_listen(ape_socket *socket, uint16_t port, const char *local_ip,
     addr.sin_addr.s_addr = inet_addr(local_ip);
     memset(&(addr.sin_zero), '\0', 8);
 
+#ifdef _WIN32
+    /*
+        SO_REUSEADDR of Windows lets a second socket listen on the same port
+        (it isn't the one of POSIX, which only allows TIME_WAIT) : two servers
+        would share a port without any error. SO_EXCLUSIVEADDRUSE refuses it.
+    */
+    setsockopt(socket->s.fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, &reuse_addr,
+               sizeof(int));
+#else
     setsockopt(socket->s.fd, SOL_SOCKET, SO_REUSEADDR, &reuse_addr,
                sizeof(int));
+#endif
 #ifdef SO_REUSEPORT
     if (reuse_port
         && setsockopt(socket->s.fd, SOL_SOCKET, SO_REUSEPORT, &reuse_port,
