@@ -85,7 +85,9 @@ TEST(Socket, Simple)
 
 #include <string>
 #include <vector>
+#ifndef _WIN32
 #include <netinet/tcp.h>
+#endif
 #include <ape_events_loop.h>
 
 struct cork_test {
