@@ -14,12 +14,18 @@
 #define USE_EPOLL_HANDLER
 #elif defined(__APPLE__)
 #define USE_KQUEUE_HANDLER
+#elif defined(_WIN32)
+#define USE_WEPOLL_HANDLER
 #else
 #error "No suitable IO handler found"
 #endif
 #endif
 
+#ifdef _WIN32
+#include "port/windows.h"
+#else
 #include "port/POSIX.h"
+#endif
 
 #define APE_WAKEUP_CALLBACKS_MAX 8
 

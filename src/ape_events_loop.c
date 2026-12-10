@@ -10,7 +10,9 @@
 #include "ape_timers_next.h"
 #include "ape_events_loop.h"
 
+#ifndef _WIN32
 #include <sys/time.h>
+#endif
 #include <stdio.h>
 #include <stddef.h>
 
@@ -161,7 +163,8 @@ event_loop:
                             } else if (cursocket->states.state
                                        == APE_SOCKET_ST_PROGRESS) {
                                 int ret;
-                                char serror          = '\0';
+                                /* An int : Winsock fails with less */
+                                int serror           = 0;
                                 socklen_t serror_len = sizeof(serror);
 
                                 if ((ret = getsockopt(fd, SOL_SOCKET, SO_ERROR,

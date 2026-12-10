@@ -7,6 +7,14 @@
 #include "ape_array.h"
 #include <string.h>
 
+/* strcasecmp() is _stricmp() for Windows */
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#define strncasecmp _strnicmp
+#else
+#include <strings.h>
+#endif
+
 
 static void ape_array_clean_cb(ape_pool_t *item, void *ctx);
 

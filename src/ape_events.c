@@ -10,7 +10,9 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #define APE_DEFAULT_EVENTS_SIZE 32
 
@@ -25,6 +27,8 @@ int events_add(ape_event_descriptor *evd, int bitadd, ape_global *ape)
         events_setsize(ev, ev->basemem << 1);
     }
 
+    evd->flags = 0;
+
     if (ev->add(ev, evd, bitadd) == -1) {
         return -1;
     }
@@ -37,6 +41,18 @@ int events_mod(ape_event_descriptor *evd, int bitadd, ape_global *ape)
     struct _fdevent *ev = &ape->events;
 
     return ev->mod ? ev->mod(ev, evd, bitadd) : -1;
+}
+
+void events_want_write(ape_event_descriptor *evd, ape_global *ape)
+{
+#ifdef USE_WEPOLL_HANDLER
+    if (!(evd->flags & APE_EVD_WANT_WRITE)) {
+        events_mod(evd, EVENT_READ | EVENT_WRITE, ape);
+    }
+#else
+    (void)evd;
+    (void)ape;
+#endif
 }
 
 int events_del(int fd, ape_global *ape)
@@ -141,6 +157,9 @@ int events_init(ape_global *ape)
         case EVENT_KQUEUE:
             return event_kqueue_init(&ape->events);
             break;
+        case EVENT_WEPOLL:
+            return event_wepoll_init(&ape->events);
+            break;
         case EVENT_UNKNOWN:
         case EVENT_DEVPOLL:
         case EVENT_POLL:
@@ -167,9 +186,25 @@ void events_destroy(struct _fdevent *ev)
     ev->wakeup          = NULL;
     ev->wakeup_ack      = NULL;
 
+#ifdef USE_WEPOLL_HANDLER
+    /* Two sockets, see ape_event_wepoll.c */
+    if (ev->wakeup_evd.fd != -1) {
+        sclose(ev->wakeup_evd.fd);
+        ev->wakeup_evd.fd = -1;
+    }
+    if (ev->wakeup_send_fd != -1) {
+        sclose(ev->wakeup_send_fd);
+        ev->wakeup_send_fd = -1;
+    }
+    if (ev->epoll_handle) {
+        epoll_close(ev->epoll_handle);
+        ev->epoll_handle = NULL;
+    }
+#else
     if (ev->wakeup_evd.fd != -1) {
         close(ev->wakeup_evd.fd);
         ev->wakeup_evd.fd = -1;
     }
+#endif
 }
 
