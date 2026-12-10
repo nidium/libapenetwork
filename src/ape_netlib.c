@@ -19,26 +19,25 @@
 #include <fcntl.h>
 #include <ares.h>
 
-
-#include <pthread.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 int ape_running = 1;
 
-static pthread_key_t g_APEThreadContextKey;
-static pthread_once_t g_InitOnce = PTHREAD_ONCE_INIT;
-
-/* Init Thread Local storage key */
-static void ape_inittls()
-{
-    pthread_key_create(&g_APEThreadContextKey, NULL);
-}
+/* The instance of the current thread */
+static _Thread_local ape_global *g_APEThreadContext = NULL;
 
 ape_global *APE_init()
 {
     ape_global *ape;
     struct _fdevent *fdev;
 
+#ifdef _WIN32
+    ape_winsock_init();
+#else
     signal(SIGPIPE, SIG_IGN);
+#endif
 
     if ((ape = malloc(sizeof(*ape))) == NULL) return NULL;
     fdev          = &ape->events;
@@ -48,6 +47,9 @@ ape_global *APE_init()
 #endif
 #ifdef USE_KQUEUE_HANDLER
     fdev->handler = EVENT_KQUEUE;
+#endif
+#ifdef USE_WEPOLL_HANDLER
+    fdev->handler = EVENT_WEPOLL;
 #endif
 
     ape->is_running = 1;
@@ -78,29 +80,33 @@ ape_global *APE_init()
     ape->failed_write_count    = 0;
     ape->total_memory_buffered = 0;
 
+#ifdef _WIN32
+    /* ape_random_bytes() */
+    ape->urandom_fd = -1;
+#else
     ape->urandom_fd = open("/dev/urandom", O_RDONLY);
 
-    if (!ape->urandom_fd) {
+    if (ape->urandom_fd == -1) {
         printf("Can not open /dev/urandom\n");
         return NULL;
     }
+#endif
     memset(&ape->logger, 0, sizeof(ape->logger));
 
     /* Store ape in a Thread local storage */
-    pthread_once(&g_InitOnce, ape_inittls);
-    if (pthread_getspecific(g_APEThreadContextKey) != NULL) {
+    if (g_APEThreadContext != NULL) {
         printf("[Error] An instance of APE already exists in the current thread\n");
         return NULL;
     }
 
-    pthread_setspecific(g_APEThreadContextKey, ape);
+    g_APEThreadContext = ape;
 
     return ape;
 }
 
 ape_global *APE_get()
 {
-    return (ape_global*)pthread_getspecific(g_APEThreadContextKey);
+    return g_APEThreadContext;
 }
 
 void APE_destroy(ape_global *ape)
@@ -134,13 +140,15 @@ void APE_destroy(ape_global *ape)
     }
     ape_ssl_library_destroy();
 
+#ifndef _WIN32
     close(ape->urandom_fd);
+#endif
     if (ape->logger.cleanup) {
         ape->logger.cleanup(ape->logger.ctx, ape->logger.cb_args);
     }
     //  destroying rest
     free(ape);
 
-    pthread_setspecific(g_APEThreadContextKey, NULL);
+    g_APEThreadContext = NULL;
 }
 

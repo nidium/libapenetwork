@@ -12,6 +12,7 @@
 #include "ape_pool.h"
 #include <lz4.h>
 
+#ifndef _WIN32
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
@@ -19,6 +20,7 @@
 #include <sys/un.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#endif
 
 #define APE_SOCKET_BACKLOG 511
 

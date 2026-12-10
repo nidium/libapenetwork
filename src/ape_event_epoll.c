@@ -6,8 +6,10 @@
 
 #include "ape_common.h"
 #include "ape_events.h"
+#ifndef _WIN32
 #include <sys/time.h>
 #include <unistd.h>
+#endif
 #include <errno.h>
 #include <stdint.h>
 #include <time.h>

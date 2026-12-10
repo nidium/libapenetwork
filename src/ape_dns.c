@@ -5,9 +5,11 @@
 */
 
 #include "ares.h"
+#ifndef _WIN32
 #include <netdb.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#endif
 
 #include <stdlib.h>
 #include <string.h>

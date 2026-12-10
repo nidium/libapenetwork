@@ -21,7 +21,7 @@ struct gztrailer {
     uint32_t zlen;
 };
 
-static void *zbuffer_allocate(void *opaque, uint items, uint size)
+static void *zbuffer_allocate(void *opaque, unsigned int items, unsigned int size)
 {
     APE_DEBUG("libapenetwork", "[Buffer] Allocate memory from zlib %d\n", items * size);
     return malloc(items * size);
