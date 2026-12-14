@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <time.h>
 
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -27,6 +29,164 @@ static const char *ca_files[] = {
     "/etc/ssl/ca-bundle.pem",                            /* openSUSE */
     NULL
 };
+
+/* {{{ Sessions, to be resumed */
+/*
+    What a server gives at the end of a handshake to make the next one shorter : the keys are
+    agreed on again, but its certificates aren't sent nor verified again, which is most of what a
+    handshake costs (10 ms of a Raspberry Pi 4, of the thread that runs the loop : twenty
+    pictures asked at once to the same server were a fifth of a second during which nothing else
+    ran, and are a fifth of that with their sessions).
+
+    They are kept by the context of the clients, under the name of the server, and only for
+    connections whose certificate was verified for that name : a session that is resumed isn't
+    verified again, so one that was made without verifying says nothing about who answers.
+    A session of TLS 1.2 is used as long as the server takes it. One of TLS 1.3 should be used
+    once (RFC 8446, C.4 : a second use tells who watches the network that it's the same client),
+    and a server gives one or two at each connection : each is used once, but the last one of a
+    server, which is kept until another one comes. Twenty connections opened at once would
+    otherwise find two sessions and make eighteen handshakes; what watches them sees the same
+    address ask the same server anyway. curl uses its sessions the same way.
+*/
+#define APE_SSL_SESSION_HOSTS 16
+#define APE_SSL_SESSIONS_PER_HOST 8
+
+typedef struct {
+    char name[256];
+    /* The last one given is the last one */
+    SSL_SESSION *sessions[APE_SSL_SESSIONS_PER_HOST];
+    int count;
+    /* When it was last used, for the one that leaves its place to a new host */
+    unsigned long used;
+} ape_ssl_host_t;
+
+typedef struct {
+    ape_ssl_host_t hosts[APE_SSL_SESSION_HOSTS];
+    unsigned long clock;
+} ape_ssl_sessions_t;
+
+static CRYPTO_ONCE ape_ssl_sessions_once = CRYPTO_ONCE_STATIC_INIT;
+static int ape_ssl_sessions_index        = -1;
+
+static void ape_ssl_host_clear(ape_ssl_host_t *host)
+{
+    for (int i = 0; i < host->count; i++) {
+        SSL_SESSION_free(host->sessions[i]);
+    }
+
+    host->count   = 0;
+    host->name[0] = '\0';
+}
+
+/* With the context they belong to */
+static void ape_ssl_sessions_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad, int idx, long argl, void *argp)
+{
+    ape_ssl_sessions_t *kept = ptr;
+
+    if (kept == NULL) {
+        return;
+    }
+
+    for (int i = 0; i < APE_SSL_SESSION_HOSTS; i++) {
+        ape_ssl_host_clear(&kept->hosts[i]);
+    }
+
+    free(kept);
+}
+
+static void ape_ssl_sessions_make_index(void)
+{
+    ape_ssl_sessions_index = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, ape_ssl_sessions_free);
+}
+
+static ape_ssl_sessions_t *ape_ssl_sessions_of(SSL *con)
+{
+    return ape_ssl_sessions_index < 0 ? NULL : SSL_CTX_get_ex_data(SSL_get_SSL_CTX(con), ape_ssl_sessions_index);
+}
+
+/* The sessions of a server. |make| : a place is made for it, an empty one or the one of the server that wasn't used for the longest */
+static ape_ssl_host_t *ape_ssl_sessions_host(ape_ssl_sessions_t *kept, const char *name, int make)
+{
+    ape_ssl_host_t *place = NULL;
+
+    for (int i = 0; i < APE_SSL_SESSION_HOSTS; i++) {
+        ape_ssl_host_t *host = &kept->hosts[i];
+
+        if (host->name[0] == '\0') {
+            if (place == NULL || place->name[0] != '\0') {
+                place = host;
+            }
+        } else if (strcasecmp(host->name, name) == 0) {
+            host->used = ++kept->clock;
+            return host;
+        } else if (place == NULL || (place->name[0] != '\0' && host->used < place->used)) {
+            place = host;
+        }
+    }
+
+    if (!make || strlen(name) >= sizeof(place->name)) {
+        return NULL;
+    }
+
+    ape_ssl_host_clear(place);
+    strcpy(place->name, name);
+    place->used = ++kept->clock;
+
+    return place;
+}
+
+/* OpenSSL has a new session : 1 if it's kept (its reference is then ours) */
+static int ape_ssl_session_new(SSL *con, SSL_SESSION *session)
+{
+    ape_ssl_sessions_t *kept = ape_ssl_sessions_of(con);
+    const char *name         = SSL_get_servername(con, TLSEXT_NAMETYPE_host_name);
+    ape_ssl_host_t *host;
+
+    if (kept == NULL || name == NULL || (SSL_get_verify_mode(con) & SSL_VERIFY_PEER) == 0
+        || SSL_get_verify_result(con) != X509_V_OK || !SSL_SESSION_is_resumable(session)
+        || (host = ape_ssl_sessions_host(kept, name, 1)) == NULL) {
+        return 0;
+    }
+
+    if (host->count == APE_SSL_SESSIONS_PER_HOST) {
+        SSL_SESSION_free(host->sessions[0]);
+        memmove(&host->sessions[0], &host->sessions[1], sizeof(host->sessions[0]) * --host->count);
+    }
+
+    host->sessions[host->count++] = session;
+
+    return 1;
+}
+
+/* A connection to |name|, whose certificate is verified, resumes a session if there is one */
+static void ape_ssl_session_resume(SSL *con, const char *name)
+{
+    ape_ssl_sessions_t *kept = ape_ssl_sessions_of(con);
+    ape_ssl_host_t *host     = kept != NULL ? ape_ssl_sessions_host(kept, name, 0) : NULL;
+    time_t now               = time(NULL);
+
+    while (host != NULL && host->count > 0) {
+        SSL_SESSION *session = host->sessions[host->count - 1];
+        int once             = SSL_SESSION_get_protocol_version(session) >= TLS1_3_VERSION;
+        int usable           = SSL_SESSION_is_resumable(session)
+                               && SSL_SESSION_get_time_ex(session) + (time_t)SSL_SESSION_get_timeout(session) > now;
+
+        if (usable) {
+            /* The connection takes a reference of its own */
+            SSL_set_session(con, session);
+        }
+
+        if (!usable || (once && host->count > 1)) {
+            SSL_SESSION_free(session);
+            host->count--;
+        }
+
+        if (usable) {
+            return;
+        }
+    }
+}
+/* }}} */
 
 void ape_ssl_library_init()
 {
@@ -158,6 +318,20 @@ ape_ssl_t *ape_ssl_init_global_client_ctx()
         return NULL;
     }
 
+    /* The sessions are kept here (by the name of their server), and not by OpenSSL */
+    CRYPTO_THREAD_run_once(&ape_ssl_sessions_once, ape_ssl_sessions_make_index);
+
+    if (ape_ssl_sessions_index >= 0) {
+        ape_ssl_sessions_t *kept = calloc(1, sizeof(*kept));
+
+        if (kept != NULL && SSL_CTX_set_ex_data(ctx, ape_ssl_sessions_index, kept) == 1) {
+            SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
+            SSL_CTX_sess_set_new_cb(ctx, ape_ssl_session_new);
+        } else {
+            free(kept);
+        }
+    }
+
     return ssl;
 }
 
@@ -262,6 +436,11 @@ int ape_ssl_setup_client(ape_ssl_t *ssl, const char *hostname, int verify)
     }
 
     SSL_set_verify(ssl->con, SSL_VERIFY_PEER, NULL);
+
+    /* An address has no name to keep its sessions under (none is sent to the server) */
+    if (ret == 1 && !isip) {
+        ape_ssl_session_resume(ssl->con, name);
+    }
 
     return ret == 1;
 }
