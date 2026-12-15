@@ -79,6 +79,18 @@ struct _ape_global {
         int pending; /* atomic */
     } wakeup;
 
+    /*
+        Called around what a turn of the loop runs (the events of the sockets,
+        the wake up callbacks, the timers) : after its wait, and before the
+        next one. For what must be set up and cleaned once for all the
+        callbacks of a turn.
+    */
+    struct {
+        void (*begin)(struct _ape_global *ape, void *arg);
+        void (*end)(struct _ape_global *ape, void *arg);
+        void *arg;
+    } turn;
+
     int urandom_fd;
     ape_logger_t logger;
 };

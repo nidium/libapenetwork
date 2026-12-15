@@ -94,6 +94,10 @@ event_loop:
             nfd = 0;
         }
 
+        if (ape->turn.begin) {
+            ape->turn.begin(ape, ape->turn.arg);
+        }
+
         for (i = 0; i < nfd; i++) {
             if ((evd = events_get_current_evd(&ape->events, i)) == NULL) {
                 continue;
@@ -216,6 +220,10 @@ event_loop:
         }
 
         nexttimeout = ape_timers_process_ns(ape);
+
+        if (ape->turn.end) {
+            ape->turn.end(ape, ape->turn.arg);
+        }
     }
 
     if (ape->is_running && ape->kill_handler && ape->kill_handler(0, ape)) {

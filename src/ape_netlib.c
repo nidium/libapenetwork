@@ -65,6 +65,7 @@ ape_global *APE_init()
     ape->kill_handler = NULL;
 
     memset(&ape->wakeup, 0, sizeof(ape->wakeup));
+    memset(&ape->turn, 0, sizeof(ape->turn));
 
     ape_dns_init(ape);
 
