@@ -18,6 +18,7 @@
 #include <stdio.h>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 
 /*
     c-ares closes its sockets itself, and tells us about it with
@@ -135,6 +136,69 @@ static void ares_timer_start(ape_global *ape)
     ape->dns.timer = timer;
 }
 
+/*
+    c-ares reads the name servers of the system when the channel is created.
+    It only follows them with its own event thread, which our event loop
+    replaces : a process started before the network was up, or still running
+    when the network changes, kept servers that don't answer. They are read
+    again when the file that names them has changed.
+*/
+#define APE_DNS_CONFIG "/etc/resolv.conf"
+
+static int ares_config_changed(ape_global *ape)
+{
+    struct stat st;
+    int64_t inode = 0, size = 0, seconds = 0, nanoseconds = 0;
+
+    /* A file that isn't there is a state like another */
+    if (stat(APE_DNS_CONFIG, &st) == 0) {
+        inode   = (int64_t)st.st_ino;
+        size    = (int64_t)st.st_size;
+        seconds = (int64_t)st.st_mtime;
+#ifdef __APPLE__
+        nanoseconds = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+        nanoseconds = (int64_t)st.st_mtim.tv_nsec;
+#endif
+    }
+
+    if (ape->dns.config.inode == inode && ape->dns.config.size == size
+        && ape->dns.config.seconds == seconds
+        && ape->dns.config.nanoseconds == nanoseconds) {
+        return 0;
+    }
+
+    ape->dns.config.inode       = inode;
+    ape->dns.config.size        = size;
+    ape->dns.config.seconds     = seconds;
+    ape->dns.config.nanoseconds = nanoseconds;
+
+    return 1;
+}
+
+/*
+    ares_reinit() reads the configuration on a thread of its own, and would
+    tell us about the sockets from there. Another channel reads it here, and
+    its servers are given to ours : c-ares sends the pending queries of the
+    servers that are gone to the new ones.
+*/
+static void ares_servers_reload(ape_global *ape)
+{
+    ares_channel_t *fresh;
+    char *servers;
+
+    if (ares_init_options(&fresh, NULL, 0) != ARES_SUCCESS) {
+        return;
+    }
+
+    if ((servers = ares_get_servers_csv(fresh)) != NULL) {
+        ares_set_servers_ports_csv(ape->dns.channel, servers);
+        ares_free_string(servers);
+    }
+
+    ares_destroy(fresh);
+}
+
 int ape_dns_init(ape_global *ape)
 {
     struct ares_options opt;
@@ -161,6 +225,9 @@ int ape_dns_init(ape_global *ape)
 
         return -1;
     }
+
+    memset(&ape->dns.config, 0, sizeof(ape->dns.config));
+    ares_config_changed(ape);
 
     return 0;
 }
@@ -237,6 +304,10 @@ ape_dns_state *ape_gethostbyname(const char *host,
         cb->arg        = arg;
         cb->invalidate = 0;
         cb->done       = 0;
+
+        if (ares_config_changed(ape)) {
+            ares_servers_reload(ape);
+        }
 
         ares_getaddrinfo(ape->dns.channel, host, NULL, &hints,
                          ares_getaddrinfo_cb, cb);

@@ -60,6 +60,13 @@ struct _ape_global {
         } sockets;
         /* Runs while queries are pending, to handle their timeouts */
         void *timer;
+        /* The file that names the servers, as it was when they were read */
+        struct {
+            int64_t inode;
+            int64_t size;
+            int64_t seconds;
+            int64_t nanoseconds;
+        } config;
     } dns;
 
     ape_timers timersng;
