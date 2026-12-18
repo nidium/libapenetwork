@@ -14,8 +14,26 @@ extern "C" {
 #endif
 
 
+/* Runs the loop until APE_loop_stop() : what calls it doesn't get back before */
 void APE_loop_run(ape_global *ape);
 void APE_loop_stop();
+
+/*
+    One turn of the loop, for a loop of the system that drives this one (a
+    CFRunLoop, which has to own the main thread on iOS) : waits for events
+    for |timeout_ns| at most (0 : doesn't wait), handles them, calls the wake
+    up callbacks if a wake up was asked, and runs the timers that are due.
+    Returns in how many nanoseconds the next timer is due (the time to wait
+    at most before the next turn).
+*/
+int64_t APE_loop_step(ape_global *ape, int64_t timeout_ns);
+
+/*
+    A file descriptor that is readable when the loop has events to handle,
+    wake ups included (its kqueue, or epoll) : what a loop of the system
+    watches to call APE_loop_step(). -1 if there's none.
+*/
+int APE_loop_fd(ape_global *ape);
 
 typedef void (*ape_wakeup_callback_t)(ape_global *ape, void *arg);
 
