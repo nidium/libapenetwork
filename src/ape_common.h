@@ -51,23 +51,8 @@ struct _ape_global {
     ape_ssl_t *ssl_global_ctx;
     unsigned int seed;
     struct _fdevent events;
-    struct {
-        struct ares_channeldata *channel;
-        struct {
-            struct _ares_sockets *list;
-            size_t size;
-            size_t used;
-        } sockets;
-        /* Runs while queries are pending, to handle their timeouts */
-        void *timer;
-        /* The file that names the servers, as it was when they were read */
-        struct {
-            int64_t inode;
-            int64_t size;
-            int64_t seconds;
-            int64_t nanoseconds;
-        } config;
-    } dns;
+    /* The resolver, see ape_dns.c */
+    struct _ape_dns *dns;
 
     ape_timers timersng;
     int is_running;

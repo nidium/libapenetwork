@@ -20,7 +20,6 @@
 #include <errno.h>
 #include <stdlib.h>
 
-#include "ares.h"
 
 #ifdef __linux__
 #include <sys/sendfile.h>
@@ -344,8 +343,8 @@ static int ape_socket_connect_ready_to_connect(const char *remote_ip, void *arg,
 
     socket->dns_state = NULL;
 
-#ifdef _HAS_ARES_SUPPORT
-    if (status != ARES_SUCCESS) {
+#ifdef _HAS_DNS_SUPPORT
+    if (status != APE_DNS_SUCCESS) {
         ape_socket_destroy(socket);
         return -1;
     }
@@ -446,7 +445,7 @@ int APE_socket_connect(ape_socket *socket, uint16_t port,
         return ape_socket_connect_ready_to_connect(remote_ip_host, socket, 0);
     }
 
-#ifdef _HAS_ARES_SUPPORT
+#ifdef _HAS_DNS_SUPPORT
     socket->dns_state
         = ape_gethostbyname(remote_ip_host, ape_socket_connect_ready_to_connect,
                             socket, socket->ape);
@@ -569,6 +568,7 @@ static int ape_socket_close(ape_socket *socket)
 
     ape = socket->ape;
     ape_dns_invalidate(socket->dns_state);
+    socket->dns_state    = NULL;
     socket->states.state = APE_SOCKET_ST_OFFLINE;
 
     if (socket->callbacks.on_disconnect != NULL) {
