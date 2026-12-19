@@ -17,7 +17,6 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
-#include <ares.h>
 
 
 #include <pthread.h>
@@ -106,23 +105,7 @@ ape_global *APE_get()
 
 void APE_destroy(ape_global *ape)
 {
-    //  destroying dns
-    struct _ares_sockets *as;
-    size_t i;
-
-    ares_cancel(ape->dns.channel);
-    as = ape->dns.sockets.list;
-
-    for (i = 0; i < ape->dns.sockets.size; i++) {
-        events_del(as->s.fd, ape);
-        as++;
-    }
-
-    free(ape->dns.sockets.list);
-    ape->dns.sockets.size = 0;
-    ape->dns.sockets.used = 0;
-    ares_destroy(ape->dns.channel);
-    ares_library_cleanup();
+    ape_dns_destroy(ape);
 
     //  destroying events
     events_destroy(&ape->events);

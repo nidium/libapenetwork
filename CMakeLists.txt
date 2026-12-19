@@ -7,7 +7,7 @@
 #   cmake -G Ninja -B build [-DAPENETWORK_UNIT_TESTS=ON]
 #   cmake --build build
 #
-# The including project can give c-ares, OpenSSL, zlib and LZ4 in a target named
+# The including project can give c-ares (Linux), OpenSSL, zlib and LZ4 in a target named
 # "apenetwork-deps" (and gtest in GTest::gtest_main). The ones of the system are used
 # otherwise.
 
@@ -20,11 +20,15 @@ if(NOT TARGET apenetwork-deps)
     find_package(OpenSSL 3.0 REQUIRED)
     find_package(ZLIB REQUIRED)
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(CARES REQUIRED IMPORTED_TARGET libcares)
     pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
     add_library(apenetwork-deps INTERFACE)
     target_link_libraries(apenetwork-deps INTERFACE
-        PkgConfig::CARES PkgConfig::LZ4 OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
+        PkgConfig::LZ4 OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
+    # Apple's systems resolve names with the resolver of the system (ape_dns.c)
+    if(NOT APPLE)
+        pkg_check_modules(CARES REQUIRED IMPORTED_TARGET libcares)
+        target_link_libraries(apenetwork-deps INTERFACE PkgConfig::CARES)
+    endif()
 endif()
 
 add_library(apenetwork STATIC

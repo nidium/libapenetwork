@@ -4,7 +4,6 @@
    that can be found in the LICENSE file.
 */
 
-#include "ares.h"
 #include <netdb.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -18,6 +17,287 @@
 #include <stdio.h>
 
 #include <fcntl.h>
+#include <sys/stat.h>
+
+struct _ape_dns_fd
+{
+    _APE_FD_DELEGATE_TPL
+};
+
+#ifdef __APPLE__
+
+/*
+    On Apple's systems, names are resolved by the system (mDNSResponder), as
+    the other applications do : with the servers it chose for each name (a
+    VPN, encrypted DNS, Private Relay, a profile), /etc/hosts and .local. An
+    application that sends queries to the server of the network itself is
+    using the local network for iOS, which asks the user first.
+
+    One connection to mDNSResponder is shared by the queries. It is a Unix
+    socket, in the event loop : its answers are read when it's readable, by
+    DNSServiceProcessResult(), which calls the callback of their query.
+*/
+#include <dns_sd.h>
+
+struct _ape_dns
+{
+    /* NULL until the first query, and once mDNSResponder went away */
+    DNSServiceRef connection;
+    struct _ape_dns_fd io;
+    ape_dns_state *pending;
+};
+
+static void dns_unlink(ape_dns_state *state)
+{
+    struct _ape_dns *dns = state->ape->dns;
+
+    if (state->prev) {
+        state->prev->next = state->next;
+    } else if (dns->pending == state) {
+        dns->pending = state->next;
+    }
+    if (state->next) {
+        state->next->prev = state->prev;
+    }
+
+    state->prev = state->next = NULL;
+}
+
+/*
+    The connection is gone (mDNSResponder was restarted) : the queries it had
+    are ended with an error, the next one makes another connection.
+*/
+static void dns_connection_close(ape_global *ape, int status, int notify)
+{
+    struct _ape_dns *dns = ape->dns;
+    ape_dns_state *state, *next;
+
+    if (dns->connection == NULL) {
+        return;
+    }
+
+    events_del(DNSServiceRefSockFD(dns->connection), ape);
+    /* Deallocates the queries that share it too */
+    DNSServiceRefDeallocate(dns->connection);
+    dns->connection = NULL;
+
+    state        = dns->pending;
+    dns->pending = NULL;
+
+    for (; state != NULL; state = next) {
+        next         = state->next;
+        state->query = NULL;
+        state->done  = 1;
+        if (notify && !state->invalidate) {
+            state->callback(NULL, state->arg, status);
+        }
+        free(state);
+    }
+}
+
+static void dns_io(int fd, int ev, void *data, ape_global *ape)
+{
+    DNSServiceErrorType err;
+
+    if (ape->dns->connection == NULL) {
+        return;
+    }
+
+    if ((err = DNSServiceProcessResult(ape->dns->connection))
+        != kDNSServiceErr_NoError) {
+        dns_connection_close(ape, err, 1);
+    }
+}
+
+static int dns_connection_open(ape_global *ape)
+{
+    struct _ape_dns *dns = ape->dns;
+    int fd;
+
+    if (dns->connection != NULL) {
+        return 0;
+    }
+
+    if (DNSServiceCreateConnection(&dns->connection)
+        != kDNSServiceErr_NoError) {
+        dns->connection = NULL;
+        return -1;
+    }
+
+    if ((fd = DNSServiceRefSockFD(dns->connection)) < 0) {
+        DNSServiceRefDeallocate(dns->connection);
+        dns->connection = NULL;
+        return -1;
+    }
+
+    dns->io.s.fd   = fd;
+    dns->io.s.type = APE_EVENT_DELEGATE;
+    dns->io.on_io  = dns_io;
+    dns->io.data   = NULL;
+
+    events_add((ape_event_descriptor *)&dns->io, EVENT_READ | EVENT_LEVEL, ape);
+
+    return 0;
+}
+
+static void DNSSD_API dns_answer(DNSServiceRef query,
+                                 DNSServiceFlags flags,
+                                 uint32_t interface,
+                                 DNSServiceErrorType err,
+                                 const char *name,
+                                 const struct sockaddr *address,
+                                 uint32_t ttl,
+                                 void *arg)
+{
+    ape_dns_state *state = arg;
+    char ret[INET_ADDRSTRLEN];
+    int found;
+
+    /* Another address of a name already given */
+    if (state->done) {
+        return;
+    }
+
+    found = err == kDNSServiceErr_NoError && (flags & kDNSServiceFlagsAdd)
+            && address != NULL && address->sa_family == AF_INET
+            && inet_ntop(AF_INET, &((struct sockaddr_in *)address)->sin_addr,
+                         ret, sizeof(ret))
+                   != NULL;
+
+    /* The first answer is the one : an address, no such name, the timeout */
+    state->done = 1;
+    dns_unlink(state);
+    DNSServiceRefDeallocate(state->query);
+    state->query = NULL;
+
+    if (!state->invalidate) {
+        if (found) {
+            state->callback(ret, state->arg, APE_DNS_SUCCESS);
+        } else {
+            state->callback(NULL, state->arg,
+                            err != kDNSServiceErr_NoError
+                                ? err
+                                : kDNSServiceErr_NoSuchRecord);
+        }
+    }
+
+    free(state);
+}
+
+static int dns_query(ape_dns_state *state, const char *host)
+{
+    struct _ape_dns *dns = state->ape->dns;
+    DNSServiceRef query;
+    DNSServiceErrorType err;
+
+    if (dns_connection_open(state->ape) != 0) {
+        return kDNSServiceErr_ServiceNotRunning;
+    }
+
+    /* A copy of the shared one, see kDNSServiceFlagsShareConnection */
+    query = dns->connection;
+
+    /*
+        IPv4 : the sockets only handle it. Intermediates : a name that doesn't
+        exist is said at once (not after the timeout of the system).
+    */
+    err = DNSServiceGetAddrInfo(
+        &query,
+        kDNSServiceFlagsShareConnection | kDNSServiceFlagsTimeout
+            | kDNSServiceFlagsReturnIntermediates,
+        kDNSServiceInterfaceIndexAny, kDNSServiceProtocol_IPv4, host,
+        dns_answer, state);
+
+    if (err != kDNSServiceErr_NoError) {
+        return err;
+    }
+
+    state->query = query;
+    state->prev  = NULL;
+    state->next  = dns->pending;
+    if (dns->pending) {
+        dns->pending->prev = state;
+    }
+    dns->pending = state;
+
+    return kDNSServiceErr_NoError;
+}
+
+int ape_dns_init(ape_global *ape)
+{
+    if ((ape->dns = calloc(1, sizeof(struct _ape_dns))) == NULL) {
+        return -1;
+    }
+
+    return 0;
+}
+
+void ape_dns_destroy(ape_global *ape)
+{
+    if (ape->dns == NULL) {
+        return;
+    }
+
+    dns_connection_close(ape, kDNSServiceErr_ServiceNotRunning, 0);
+    free(ape->dns);
+    ape->dns = NULL;
+}
+
+static int dns_start(ape_dns_state *state, const char *host)
+{
+    int err = dns_query(state, host);
+
+    if (err == kDNSServiceErr_ServiceNotRunning
+        || err == kDNSServiceErr_BadReference) {
+        /* A connection that broke before it said so : once more */
+        dns_connection_close(state->ape, err, 1);
+        err = dns_query(state, host);
+    }
+
+    return err;
+}
+
+void ape_dns_invalidate(ape_dns_state *state)
+{
+    if (state == NULL || state->done) {
+        return;
+    }
+
+    /* Nothing more is read for it : it's forgotten now */
+    dns_unlink(state);
+    if (state->query) {
+        DNSServiceRefDeallocate(state->query);
+    }
+    free(state);
+}
+
+#else
+
+/*
+    Elsewhere, c-ares : its sockets and its timers are in the event loop.
+*/
+#include "ares.h"
+
+struct _ape_dns
+{
+    ares_channel_t *channel;
+    struct
+    {
+        struct _ape_dns_fd *list;
+        size_t size;
+        size_t used;
+    } sockets;
+    /* Runs while queries are pending, to handle their timeouts */
+    void *timer;
+    /* The file that names the servers, as it was when they were read */
+    struct
+    {
+        int64_t inode;
+        int64_t size;
+        int64_t seconds;
+        int64_t nanoseconds;
+    } config;
+};
 
 /*
     c-ares closes its sockets itself, and tells us about it with
@@ -31,26 +311,26 @@ static void ares_io(int fd, int ev, void *data, ape_global *ape)
     event.events = (ev & EVENT_READ ? ARES_FD_EVENT_READ : 0)
                    | (ev & EVENT_WRITE ? ARES_FD_EVENT_WRITE : 0);
 
-    ares_process_fds(ape->dns.channel, &event, 1, ARES_PROCESS_FLAG_NONE);
+    ares_process_fds(ape->dns->channel, &event, 1, ARES_PROCESS_FLAG_NONE);
 }
 
 static void ares_socket_cb(void *data, ares_socket_t s, int read, int write)
 {
     ape_global *ape = data;
-    struct _ares_sockets *slot = NULL;
+    struct _ape_dns_fd *slot = NULL;
     size_t i;
 
     int listenfor = (read ? EVENT_READ : 0) | (write ? EVENT_WRITE : 0);
 
-    for (i = 0; i < ape->dns.sockets.size; i++) {
-        struct _ares_sockets *cur = &ape->dns.sockets.list[i];
+    for (i = 0; i < ape->dns->sockets.size; i++) {
+        struct _ape_dns_fd *cur = &ape->dns->sockets.list[i];
 
         if (cur->s.fd == s) {
             /* Modify or delete the object (+ return) */
             if (!listenfor) {
                 events_del(s, ape);
                 cur->s.fd = 0;
-                ape->dns.sockets.used--;
+                ape->dns->sockets.used--;
             } else {
                 events_mod((ape_event_descriptor *)cur, listenfor | EVENT_LEVEL,
                            ape);
@@ -71,7 +351,7 @@ static void ares_socket_cb(void *data, ares_socket_t s, int read, int write)
             c-ares uses one or two sockets per name server.
         */
         APE_ERROR("libapenetwork", "[DNS] Too many sockets (%d)\n",
-                  (int)ape->dns.sockets.size);
+                  (int)ape->dns->sockets.size);
         return;
     }
 
@@ -79,7 +359,7 @@ static void ares_socket_cb(void *data, ares_socket_t s, int read, int write)
     slot->s.type = APE_EVENT_DELEGATE;
     slot->on_io  = ares_io;
     slot->data   = NULL;
-    ape->dns.sockets.used++;
+    ape->dns->sockets.used++;
 
     events_add((ape_event_descriptor *)slot, listenfor | EVENT_LEVEL, ape);
 }
@@ -92,7 +372,10 @@ static int ares_timer_cleared(void *arg)
 {
     ape_global *ape = arg;
 
-    ape->dns.timer = NULL;
+    /* APE_destroy() ends the resolver before the timers */
+    if (ape->dns != NULL) {
+        ape->dns->timer = NULL;
+    }
 
     return 0;
 }
@@ -102,14 +385,18 @@ static int ares_timer(void *arg)
     ape_global *ape = arg;
     struct timeval tv, *ptv;
 
-    ares_process_fds(ape->dns.channel, NULL, 0, ARES_PROCESS_FLAG_NONE);
+    if (ape->dns == NULL) {
+        return 0;
+    }
 
-    if (ares_queue_active_queries(ape->dns.channel) == 0) {
+    ares_process_fds(ape->dns->channel, NULL, 0, ARES_PROCESS_FLAG_NONE);
+
+    if (ares_queue_active_queries(ape->dns->channel) == 0) {
         /* Returning 0 destroys the timer, see ares_timer_cleared() */
         return 0;
     }
 
-    ptv = ares_timeout(ape->dns.channel, NULL, &tv);
+    ptv = ares_timeout(ape->dns->channel, NULL, &tv);
     if (ptv == NULL) {
         return 250;
     }
@@ -122,8 +409,8 @@ static void ares_timer_start(ape_global *ape)
 {
     ape_timer_t *timer;
 
-    if (ape->dns.timer != NULL
-        || ares_queue_active_queries(ape->dns.channel) == 0) {
+    if (ape->dns->timer != NULL
+        || ares_queue_active_queries(ape->dns->channel) == 0) {
         return;
     }
 
@@ -132,37 +419,127 @@ static void ares_timer_start(ape_global *ape)
     }
 
     APE_timer_setclearfunc(timer, ares_timer_cleared);
-    ape->dns.timer = timer;
+    ape->dns->timer = timer;
+}
+
+/*
+    c-ares reads the name servers of the system when the channel is created.
+    It only follows them with its own event thread, which our event loop
+    replaces : a process started before the network was up, or still running
+    when the network changes, kept servers that don't answer. They are read
+    again when the file that names them has changed.
+*/
+#define APE_DNS_CONFIG "/etc/resolv.conf"
+
+static int ares_config_changed(ape_global *ape)
+{
+    struct stat st;
+    int64_t inode = 0, size = 0, seconds = 0, nanoseconds = 0;
+
+    /* A file that isn't there is a state like another */
+    if (stat(APE_DNS_CONFIG, &st) == 0) {
+        inode       = (int64_t)st.st_ino;
+        size        = (int64_t)st.st_size;
+        seconds     = (int64_t)st.st_mtime;
+        nanoseconds = (int64_t)st.st_mtim.tv_nsec;
+    }
+
+    if (ape->dns->config.inode == inode && ape->dns->config.size == size
+        && ape->dns->config.seconds == seconds
+        && ape->dns->config.nanoseconds == nanoseconds) {
+        return 0;
+    }
+
+    ape->dns->config.inode       = inode;
+    ape->dns->config.size        = size;
+    ape->dns->config.seconds     = seconds;
+    ape->dns->config.nanoseconds = nanoseconds;
+
+    return 1;
+}
+
+/*
+    ares_reinit() reads the configuration on a thread of its own, and would
+    tell us about the sockets from there. Another channel reads it here, and
+    its servers are given to ours : c-ares sends the pending queries of the
+    servers that are gone to the new ones.
+*/
+static void ares_servers_reload(ape_global *ape)
+{
+    ares_channel_t *fresh;
+    char *servers;
+
+    if (ares_init_options(&fresh, NULL, 0) != ARES_SUCCESS) {
+        return;
+    }
+
+    if ((servers = ares_get_servers_csv(fresh)) != NULL) {
+        ares_set_servers_ports_csv(ape->dns->channel, servers);
+        ares_free_string(servers);
+    }
+
+    ares_destroy(fresh);
 }
 
 int ape_dns_init(ape_global *ape)
 {
     struct ares_options opt;
-    int ret;
+    struct _ape_dns *dns;
 
     if (ares_library_init(ARES_LIB_INIT_ALL) != 0) {
         return -1;
     }
 
+    if ((dns = calloc(1, sizeof(struct _ape_dns))) == NULL) {
+        return -1;
+    }
+
+    dns->sockets.list = calloc(32, sizeof(struct _ape_dns_fd));
+    dns->sockets.size = 32;
+    dns->sockets.used = 0;
+    dns->timer        = NULL;
+
     memset(&opt, 0, sizeof(opt));
-
-    ape->dns.sockets.list = calloc(32, sizeof(struct _ares_sockets));
-    ape->dns.sockets.size = 32;
-    ape->dns.sockets.used = 0;
-    ape->dns.timer        = NULL;
-
     opt.sock_state_cb      = ares_socket_cb;
     opt.sock_state_cb_data = ape;
 
     /* At the moment we only use one dns channel */
-    if ((ret = ares_init_options(&ape->dns.channel, &opt,
-                                 ARES_OPT_SOCK_STATE_CB))
+    if (ares_init_options(&dns->channel, &opt, ARES_OPT_SOCK_STATE_CB)
         != ARES_SUCCESS) {
-
+        free(dns->sockets.list);
+        free(dns);
         return -1;
     }
 
+    ape->dns = dns;
+    ares_config_changed(ape);
+
     return 0;
+}
+
+void ape_dns_destroy(ape_global *ape)
+{
+    struct _ape_dns *dns = ape->dns;
+    size_t i;
+
+    if (dns == NULL) {
+        return;
+    }
+
+    ares_cancel(dns->channel);
+
+    for (i = 0; i < dns->sockets.size; i++) {
+        if (dns->sockets.list[i].s.fd) {
+            events_del(dns->sockets.list[i].s.fd, ape);
+        }
+    }
+
+    free(dns->sockets.list);
+    ares_destroy(dns->channel);
+    ares_library_cleanup();
+
+    free(dns);
+    ape->dns = NULL;
 }
 
 static int params_free(void *arg)
@@ -177,6 +554,7 @@ static void ares_getaddrinfo_cb(void *arg, int status, int timeouts,
     struct _ape_dns_cb_argv *params = arg;
     struct ares_addrinfo_node *node;
     char ret[46];
+    /* Used by timer_dispatch_async() */
     ape_global *ape = params->ape;
 
     params->done = 1;
@@ -198,7 +576,7 @@ static void ares_getaddrinfo_cb(void *arg, int status, int timeouts,
         && inet_ntop(AF_INET, &((struct sockaddr_in *)node->ai_addr)->sin_addr,
                      ret, sizeof(ret))
                != NULL) {
-        params->callback(ret, params->arg, ARES_SUCCESS);
+        params->callback(ret, params->arg, APE_DNS_SUCCESS);
     } else {
         params->callback(NULL, params->arg,
                          status == ARES_SUCCESS ? ARES_ENOTFOUND : status);
@@ -208,47 +586,31 @@ static void ares_getaddrinfo_cb(void *arg, int status, int timeouts,
         ares_freeaddrinfo(res);
     }
 
+    /* ape_gethostbyname() reads it after a callback called at once */
     timer_dispatch_async(params_free, params);
 }
 
-ape_dns_state *ape_gethostbyname(const char *host,
-                                 ape_gethostbyname_callback callback, void *arg,
-                                 ape_global *ape)
+static int dns_start(ape_dns_state *state, const char *host)
 {
-    struct in_addr addr4;
+    struct ares_addrinfo_hints hints;
+    ape_global *ape = state->ape;
 
-    if (inet_pton(AF_INET, host, &addr4) == 1) {
-        callback(host, arg, ARES_SUCCESS);
+    /* The sockets only handle IPv4 */
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags    = ARES_AI_NOSORT;
 
-        return NULL;
-    } else {
-        struct _ape_dns_cb_argv *cb = malloc(sizeof(*cb));
-        struct ares_addrinfo_hints hints;
-
-        /* The sockets only handle IPv4 */
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family   = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags    = ARES_AI_NOSORT;
-
-        cb->ape        = ape;
-        cb->callback   = callback;
-        cb->origin     = host;
-        cb->arg        = arg;
-        cb->invalidate = 0;
-        cb->done       = 0;
-
-        ares_getaddrinfo(ape->dns.channel, host, NULL, &hints,
-                         ares_getaddrinfo_cb, cb);
-
-        ares_timer_start(ape);
-
-        if (cb->done) {
-            return NULL;
-        }
-
-        return cb;
+    if (ares_config_changed(ape)) {
+        ares_servers_reload(ape);
     }
+
+    ares_getaddrinfo(ape->dns->channel, host, NULL, &hints, ares_getaddrinfo_cb,
+                     state);
+
+    ares_timer_start(ape);
+
+    return APE_DNS_SUCCESS;
 }
 
 void ape_dns_invalidate(ape_dns_state *state)
@@ -258,3 +620,44 @@ void ape_dns_invalidate(ape_dns_state *state)
     }
 }
 
+#endif
+
+ape_dns_state *ape_gethostbyname(const char *host,
+                                 ape_gethostbyname_callback callback, void *arg,
+                                 ape_global *ape)
+{
+    struct in_addr addr4;
+    ape_dns_state *state;
+    int err;
+
+    if (inet_pton(AF_INET, host, &addr4) == 1) {
+        callback(host, arg, APE_DNS_SUCCESS);
+
+        return NULL;
+    }
+
+    if ((state = calloc(1, sizeof(*state))) == NULL) {
+        callback(NULL, arg, -1);
+
+        return NULL;
+    }
+
+    state->ape      = ape;
+    state->callback = callback;
+    state->origin   = host;
+    state->arg      = arg;
+
+    if ((err = dns_start(state, host)) != APE_DNS_SUCCESS) {
+        free(state);
+        callback(NULL, arg, err);
+
+        return NULL;
+    }
+
+    /* c-ares : already answered (an error, a name of /etc/hosts) */
+    if (state->done) {
+        return NULL;
+    }
+
+    return state;
+}

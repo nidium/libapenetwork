@@ -9,15 +9,13 @@
 
 #include "unittest.h"
 
-#include <ares.h>
-
 #include <ape_netlib.h>
 #include <ape_dns.h>
 #include <ape_events_loop.h>
 
 static int shutdown_loop_on_resolve(const char *ip, void *arg, int status)
 {
-    EXPECT_EQ(status, ARES_SUCCESS);
+    EXPECT_EQ(status, APE_DNS_SUCCESS);
     EXPECT_STREQ(ip, (char *)arg);
 
     ape_running = 0;
@@ -30,19 +28,71 @@ TEST(DNS, Init)
     ape_global *g_ape;
 
     g_ape = APE_init();
-    EXPECT_EQ(g_ape->dns.sockets.size, 32);
-    EXPECT_EQ(g_ape->dns.sockets.used, 0);
+    EXPECT_TRUE(g_ape->dns != NULL);
 
     APE_destroy(g_ape);
+    EXPECT_TRUE(g_ape->dns == NULL);
+}
+
+static int never_called(const char *ip, void *arg, int status)
+{
+    ADD_FAILURE() << "the callback of an invalidated query was called";
+
+    return 0;
+}
+
+static int stop_loop(void *arg)
+{
+    ape_running = 0;
+
+    return 0;
 }
 
 TEST(DNS, Invalidate)
 {
-    ape_dns_state state;
+    ape_global *g_ape;
+    ape_dns_state *dns_state;
 
-    state.invalidate = 2;
-    ape_dns_invalidate(&state);
-    EXPECT_EQ(state.invalidate, 1);
+    g_ape = APE_init();
+
+    ape_running = g_ape->is_running = 1;
+    // .invalid names never exist (RFC 6761)
+    dns_state = ape_gethostbyname("nidium.invalid", never_called, NULL, g_ape);
+    ASSERT_TRUE(dns_state != NULL);
+    ape_dns_invalidate(dns_state);
+
+    APE_timer_create(g_ape, 500, stop_loop, NULL);
+    APE_loop_run(g_ape);
+
+    APE_destroy(g_ape);
+}
+
+static int not_found(const char *ip, void *arg, int status)
+{
+    EXPECT_NE(status, APE_DNS_SUCCESS);
+    EXPECT_TRUE(ip == NULL);
+    *(int *)arg = 1;
+
+    ape_running = 0;
+
+    return 0;
+}
+
+TEST(DNS, NotFound)
+{
+    ape_global *g_ape;
+    int called = 0;
+
+    g_ape = APE_init();
+
+    ape_running = g_ape->is_running = 1;
+    ape_gethostbyname("nidium.invalid", not_found, &called, g_ape);
+    if (!called) {
+        APE_loop_run(g_ape);
+    }
+    EXPECT_EQ(called, 1);
+
+    APE_destroy(g_ape);
 }
 
 TEST(DNS, Resolve)
