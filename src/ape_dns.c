@@ -547,6 +547,8 @@ static void ares_getaddrinfo_cb(void *arg, int status, int timeouts,
     struct _ape_dns_cb_argv *params = arg;
     struct ares_addrinfo_node *node;
     char ret[46];
+    /* Used by timer_dispatch_async() */
+    ape_global *ape = params->ape;
 
     params->done = 1;
 
