@@ -372,7 +372,10 @@ static int ares_timer_cleared(void *arg)
 {
     ape_global *ape = arg;
 
-    ape->dns->timer = NULL;
+    /* APE_destroy() ends the resolver before the timers */
+    if (ape->dns != NULL) {
+        ape->dns->timer = NULL;
+    }
 
     return 0;
 }
@@ -381,6 +384,10 @@ static int ares_timer(void *arg)
 {
     ape_global *ape = arg;
     struct timeval tv, *ptv;
+
+    if (ape->dns == NULL) {
+        return 0;
+    }
 
     ares_process_fds(ape->dns->channel, NULL, 0, ARES_PROCESS_FLAG_NONE);
 
