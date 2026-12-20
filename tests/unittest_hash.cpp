@@ -152,3 +152,73 @@ TEST(Hash, HashTableStr)
 #undef KEY1
 #undef KEY2
 
+static int g_hash_cleaned = 0;
+static void *g_hash_last_cleaned = NULL;
+
+static void Counting_Delete(ape_htable_item_t *item)
+{
+    g_hash_cleaned++;
+    g_hash_last_cleaned = item->content.addrs;
+}
+
+/*
+    Keys are compared as they are hashed, with their case : until 2026-12-20
+    "Load" and "load" were one key when they fell in the same bucket, two
+    otherwise (a table of one bucket puts them in the same one)
+*/
+TEST(Hash, KeysKeepTheirCase)
+{
+    ape_htable_t *table = hashtbl_init_with_size(APE_HASH_STR, 1);
+    int lower = 1, upper = 2;
+
+    hashtbl_append(table, "load", 4, &lower);
+    hashtbl_append(table, "Load", 4, &upper);
+
+    EXPECT_EQ(hashtbl_seek(table, "load", 4), &lower);
+    EXPECT_EQ(hashtbl_seek(table, "Load", 4), &upper);
+
+    hashtbl_free(table);
+}
+
+/*
+    A key given again replaces its value : with a cleaner, the value replaced
+    is the one cleaned, not the new one (until 2026-12-20 the new value was
+    cleaned and kept, the old one leaked)
+*/
+TEST(Hash, ReplacedValueIsCleaned)
+{
+    int first = 1, second = 2, third = 3;
+
+    for (int type = 0; type < 2; type++) {
+        ape_htable_t *table = hashtbl_init(type ? APE_HASH_STR : APE_HASH_INT);
+
+        hashtbl_set_cleaner(table, Counting_Delete);
+        g_hash_cleaned = 0;
+
+        if (type) {
+            hashtbl_append(table, "replaced", 8, &first);
+            hashtbl_append(table, "replaced", 8, &second);
+            EXPECT_EQ(hashtbl_seek(table, "replaced", 8), &second);
+        } else {
+            hashtbl_append64(table, 42, &first);
+            hashtbl_append64(table, 42, &second);
+            EXPECT_EQ(hashtbl_seek64(table, 42), &second);
+        }
+
+        EXPECT_EQ(g_hash_cleaned, 1);
+        EXPECT_EQ(g_hash_last_cleaned, &first);
+
+        /* The same value again : nothing to clean */
+        if (type) {
+            hashtbl_append(table, "replaced", 8, &second);
+        } else {
+            hashtbl_append64(table, 42, &second);
+        }
+        EXPECT_EQ(g_hash_cleaned, 1);
+
+        (void)third;
+        hashtbl_free(table);
+        EXPECT_EQ(g_hash_cleaned, 2);
+        EXPECT_EQ(g_hash_last_cleaned, &second);
+    }
+}

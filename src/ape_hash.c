@@ -106,8 +106,13 @@ void hashtbl_append64(ape_htable_t *htbl, uint64_t key, void *structaddr)
 
         while (hDbl != NULL) {
             if (key == hDbl->key.integer) {
-                if (htbl->cleaner) {
-                    htbl->cleaner(hTmp);
+                /*
+                    The value replaced goes, not the new one (until
+                    2026-12-20 the new one was freed and kept, the old one
+                    leaked)
+                */
+                if (htbl->cleaner && hDbl->content.addrs != structaddr) {
+                    htbl->cleaner(hDbl);
                 }
                 free(hTmp);
                 hDbl->content.addrs = (void *)structaddr;
@@ -218,7 +223,7 @@ void hashtbl_append_val32(ape_htable_t *htbl, const char *key, int key_len,
         hDbl = htbl->table[key_hash];
 
         while (hDbl != NULL) {
-            if (strcasecmp(hDbl->key.str, key) == 0) {
+            if (strcmp(hDbl->key.str, key) == 0) {
                 free(hTmp->key.str);
                 free(hTmp);
                 hDbl->content.scalar = val;
@@ -267,9 +272,10 @@ void hashtbl_append(ape_htable_t *htbl, const char *key, int key_len,
         hDbl = htbl->table[key_hash];
 
         while (hDbl != NULL) {
-            if (strcasecmp(hDbl->key.str, key) == 0) {
-                if (htbl->cleaner) {
-                    htbl->cleaner(hTmp);
+            if (strcmp(hDbl->key.str, key) == 0) {
+                /* The value replaced goes, not the new one */
+                if (htbl->cleaner && hDbl->content.addrs != structaddr) {
+                    htbl->cleaner(hDbl);
                 }
                 free(hTmp->key.str);
                 free(hTmp);
@@ -307,7 +313,7 @@ void hashtbl_erase(ape_htable_t *htbl, const char *key, int key_len)
     hPrev = NULL;
 
     while (hTmp != NULL) {
-        if (strcasecmp(hTmp->key.str, key) == 0) {
+        if (strcmp(hTmp->key.str, key) == 0) {
             if (htbl->cleaner) {
                 htbl->cleaner(hTmp);
             }
@@ -349,7 +355,7 @@ void *hashtbl_seek(ape_htable_t *htbl, const char *key, int key_len)
     hTmp = htbl->table[key_hash];
 
     while (hTmp != NULL) {
-        if (strcasecmp(hTmp->key.str, key) == 0) {
+        if (strcmp(hTmp->key.str, key) == 0) {
             return (void *)(hTmp->content.addrs);
         }
         hTmp = hTmp->next;
@@ -372,7 +378,7 @@ uint32_t hashtbl_seek_val32(ape_htable_t *htbl, const char *key, int key_len)
     hTmp = htbl->table[key_hash];
 
     while (hTmp != NULL) {
-        if (strcasecmp(hTmp->key.str, key) == 0) {
+        if (strcmp(hTmp->key.str, key) == 0) {
             return hTmp->content.scalar;
         }
         hTmp = hTmp->next;

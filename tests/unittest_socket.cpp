@@ -227,3 +227,65 @@ TEST(Socket, CorkBigData)
 
     EXPECT_TRUE(ordered);
 }
+
+struct listen_test
+{
+    int accepted;
+    int disconnected;
+};
+
+static void listen_accepted(ape_socket *server,
+                            ape_socket *client,
+                            ape_global *ape,
+                            void *arg)
+{
+    ((struct listen_test *)arg)->accepted++;
+    APE_loop_stop();
+}
+
+static void listen_disconnected(ape_socket *s, ape_global *ape, void *arg)
+{
+    ((struct listen_test *)arg)->disconnected++;
+    APE_loop_stop();
+}
+
+/*
+    A listen that fails (its port is taken) closes the descriptor of the
+    socket, which is still to destroy by who made it. Destroying it must not
+    close that number again : the system gave it to the next descriptor the
+    process opened, here the socket of a server that then never hears of its
+    clients.
+*/
+TEST(Socket, ListenThatFailsClosesItsDescriptorOnce)
+{
+    struct listen_test t = { 0, 0 };
+    ape_global *g_ape    = APE_init();
+
+    ape_socket *first = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
+    ASSERT_NE(APE_socket_listen(first, 47341, "127.0.0.1", 0, 0), -1);
+
+    ape_socket *failed = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
+    ASSERT_EQ(APE_socket_listen(failed, 47341, "127.0.0.1", 0, 0), -1);
+
+    ape_socket *server            = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
+    server->callbacks.on_connect = listen_accepted;
+    server->callbacks.arg        = &t;
+    ASSERT_NE(APE_socket_listen(server, 47342, "127.0.0.1", 0, 0), -1);
+
+    APE_socket_shutdown_now(failed);
+
+    ape_socket *client               = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
+    client->callbacks.on_disconnect = listen_disconnected;
+    client->callbacks.arg           = &t;
+    ASSERT_NE(APE_socket_connect(client, 47342, "127.0.0.1", 0), -1);
+
+    APE_timer_create(g_ape, 5000, cork_stop, NULL);
+
+    ape_running = 1;
+    APE_loop_run(g_ape);
+
+    EXPECT_EQ(t.accepted, 1);
+    EXPECT_EQ(t.disconnected, 0);
+
+    APE_destroy(g_ape);
+}

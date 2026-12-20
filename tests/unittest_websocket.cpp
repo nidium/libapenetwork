@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "unittest.h"
 
 #include <ape_websocket.h>
@@ -22,12 +26,26 @@ TEST(Websocket, Simple)
 
 static int ws_frames      = 0;
 static size_t ws_last_len = 0;
+/* What each call was given, and whether it was binary */
+static std::vector<std::pair<std::string, int>> ws_messages;
 
 static void ws_on_frame(websocket_state *state, const unsigned char *data,
                         ssize_t len, int binary)
 {
     ws_frames++;
     ws_last_len = len;
+    ws_messages.emplace_back(
+        std::string(data ? reinterpret_cast<const char *>(data) : "",
+                    data ? len : 0),
+        binary);
+}
+
+static void ws_start(websocket_state *wss)
+{
+    ape_ws_init(wss, 0);
+    wss->on_frame = ws_on_frame;
+    ws_frames     = 0;
+    ws_messages.clear();
 }
 
 TEST(Websocket, Frame)
@@ -93,6 +111,142 @@ TEST(Websocket, FrameTooBig)
 }
 
 /*
+    A message in several frames (what a browser sends for a long one) is given
+    whole, once. It was dropped until December 2026 : its first frame was given
+    alone and the others refused as unknown.
+*/
+TEST(Websocket, MessageInSeveralFrames)
+{
+    websocket_state wss;
+    const char frames[] = {
+        '\x01', 3, 'h', 'e', 'l', /* text, and more to come */
+        '\x00', 2, 'l', 'o',      /* a continuation */
+        '\x89', 0,                /* a ping : control frames come between */
+        '\x80', 1, '!',           /* the last one */
+        '\x81', 2, 'o', 'k'       /* then a message in one frame */
+    };
+
+    /* Given at once, then a byte at a time */
+    for (size_t step : { sizeof(frames), static_cast<size_t>(1) }) {
+        ws_start(&wss);
+
+        for (size_t pos = 0; pos < sizeof(frames); pos += step) {
+            ape_ws_process_frame(&wss, frames + pos, step);
+        }
+
+        ASSERT_EQ(ws_frames, 2) << step;
+        EXPECT_EQ(ws_messages[0].first, "hello!");
+        EXPECT_EQ(ws_messages[0].second, 0);
+        EXPECT_EQ(ws_messages[1].first, "ok");
+        EXPECT_EQ(wss.step, WS_STEP_START);
+        EXPECT_TRUE(wss.message == NULL);
+        EXPECT_EQ(wss.message_opcode, 0);
+
+        ape_ws_release(&wss);
+    }
+}
+
+/* As a client sends them : masked, each frame with its key */
+TEST(Websocket, MaskedMessageInSeveralFrames)
+{
+    websocket_state wss;
+    const unsigned char frames[] = {
+        0x02, 0x82, 1, 2, 3, 4, 'a' ^ 1, 'b' ^ 2,
+        0x00, 0x80, 5, 5, 5, 5, /* a frame of the message without data */
+        0x80, 0x83, 9, 8, 7, 6, 'c' ^ 9, 'd' ^ 8, 'e' ^ 7
+    };
+
+    ws_start(&wss);
+    ape_ws_process_frame(&wss, reinterpret_cast<const char *>(frames),
+                        sizeof(frames));
+
+    ASSERT_EQ(ws_frames, 1);
+    EXPECT_EQ(ws_messages[0].first, "abcde");
+    EXPECT_EQ(ws_messages[0].second, 1);
+
+    ape_ws_release(&wss);
+}
+
+TEST(Websocket, FramesOutOfOrder)
+{
+    websocket_state wss;
+    /* A continuation of nothing */
+    const char alone[] = { '\x80', 1, 'a', '\x81', 1, 'b' };
+    /* A message that starts while the one before didn't end */
+    const char twice[] = { '\x01', 1, 'a', '\x01', 1, 'b', '\x80', 1, 'c' };
+
+    ws_start(&wss);
+    ape_ws_process_frame(&wss, alone, sizeof(alone));
+
+    EXPECT_EQ(ws_frames, 0);
+    EXPECT_EQ(wss.step, WS_STEP_END);
+
+    ws_start(&wss);
+    ape_ws_process_frame(&wss, twice, sizeof(twice));
+
+    EXPECT_EQ(ws_frames, 0);
+    EXPECT_EQ(wss.step, WS_STEP_END);
+    EXPECT_TRUE(wss.message == NULL);
+    EXPECT_TRUE(wss.data == NULL);
+}
+
+/* Frames that are accepted alone, and make more than a message can have */
+TEST(Websocket, MessageTooBig)
+{
+    websocket_state wss;
+    const unsigned int max = APE_WS_MAX_PAYLOAD_SIZE;
+    const char first[] = { '\x02', 127, 0, 0, 0, 0,
+                           static_cast<char>(max >> 24),
+                           static_cast<char>(max >> 16),
+                           static_cast<char>(max >> 8),
+                           static_cast<char>(max) };
+    const char second[] = { '\x80', 1, 'a' };
+    std::vector<char> payload(1024 * 1024);
+
+    ws_start(&wss);
+    ape_ws_process_frame(&wss, first, sizeof(first));
+
+    for (unsigned int sent = 0; sent < max; sent += payload.size()) {
+        ape_ws_process_frame(&wss, payload.data(), payload.size());
+    }
+
+    EXPECT_EQ(ws_frames, 0);
+    EXPECT_EQ(wss.step, WS_STEP_START);
+    EXPECT_EQ(wss.message_len, max);
+
+    /* Refused when its length is known */
+    ape_ws_process_frame(&wss, second, 2);
+
+    EXPECT_EQ(ws_frames, 0);
+    EXPECT_EQ(wss.step, WS_STEP_END);
+    EXPECT_TRUE(wss.message == NULL);
+    EXPECT_EQ(wss.message_len, 0u);
+}
+
+/* What a connection that goes left of a frame and of a message */
+TEST(Websocket, Release)
+{
+    websocket_state wss;
+    const char frames[] = { '\x01', 3, 'h', 'e', 'l', '\x00', 4, 'l', 'o' };
+
+    ws_start(&wss);
+    ape_ws_process_frame(&wss, frames, sizeof(frames));
+
+    EXPECT_EQ(ws_frames, 0);
+    EXPECT_TRUE(wss.message != NULL);
+    EXPECT_TRUE(wss.data != NULL);
+
+    ape_ws_release(&wss);
+
+    EXPECT_TRUE(wss.message == NULL);
+    EXPECT_TRUE(wss.data == NULL);
+    EXPECT_EQ(wss.message_opcode, 0);
+
+    /* Twice is once */
+    ape_ws_release(&wss);
+}
+
+/*
 //@TODO: ape_ws_write
 //@TODO: void ape_ws_ping(websocket_state *state)
 */
@@ -111,4 +265,38 @@ TEST(Websocket, ComputeKey)
 
     // Keys are 24 characters : a longer one is refused
     EXPECT_TRUE(ape_ws_compute_key("0123456789012345678901234567890123", 34) == NULL);
+}
+
+/*
+    A frame that announces a big payload costs what came of it : until
+    2026-12-20 the whole payload was allocated at its first byte, so a peer
+    that announced 64 MB, sent a byte and left made us take them.
+*/
+TEST(Websocket, BigFrameCostsWhatCame)
+{
+    websocket_state wss;
+    const unsigned int max = APE_WS_MAX_PAYLOAD_SIZE;
+    const char head[]      = { '\x82', 127, 0, 0, 0, 0,
+                               static_cast<char>(max >> 24),
+                               static_cast<char>(max >> 16),
+                               static_cast<char>(max >> 8),
+                               static_cast<char>(max), 'x' };
+    std::vector<char> payload(100000, 'y');
+
+    ws_start(&wss);
+    ape_ws_process_frame(&wss, head, sizeof(head));
+
+    EXPECT_EQ(ws_frames, 0);
+    EXPECT_LE(wss.data_size, 4096u);
+
+    /* It grows with the data, and the frame is whole once it all came */
+    ape_ws_process_frame(&wss, payload.data(), payload.size());
+
+    EXPECT_GE(wss.data_size, 100001u);
+    EXPECT_LE(wss.data_size, 4u * 100001u);
+
+    ape_ws_release(&wss);
+
+    EXPECT_TRUE(wss.data == NULL);
+    EXPECT_EQ(wss.data_size, 0u);
 }

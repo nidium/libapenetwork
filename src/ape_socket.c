@@ -305,9 +305,18 @@ int APE_socket_listen(ape_socket *socket, uint16_t port, const char *local_ip,
           || socket->states.proto == APE_SOCKET_PT_SSL)
          && listen(socket->s.fd, APE_SOCKET_BACKLOG) == -1)) {
 
-        sclose(socket->s.fd);
         APE_ERROR("libapenetwork", "[Socket] bind(%s:%u) error : %s\n", local_ip, port,
                strerror(SOCKERRNO));
+
+        /*
+            The socket is still to destroy by who made it, and has no
+            descriptor anymore : closing that number again would close
+            whatever the process opened since, which the system gives the
+            lowest free number (ape_socket_close()).
+        */
+        sclose(socket->s.fd);
+        socket->s.fd = -1;
+
         return -1;
     }
     if (defer_accept) {
@@ -575,9 +584,12 @@ static int ape_socket_close(ape_socket *socket)
         socket->callbacks.on_disconnect(socket, ape, socket->callbacks.arg);
     }
 
-    sclose(APE_SOCKET_FD(socket));
+    /* A socket whose listen failed has no descriptor, and was never added */
+    if (APE_SOCKET_FD(socket) != -1) {
+        sclose(APE_SOCKET_FD(socket));
 
-    events_del(APE_SOCKET_FD(socket), ape);
+        events_del(APE_SOCKET_FD(socket), ape);
+    }
 
     return 1;
 }
@@ -595,19 +607,22 @@ static void ape_socket_packet_pool_cleaner(ape_pool_t *pool, void *ctx)
 
 static void ape_socket_job_pool_cleaner(ape_pool_t *pool, void *ctx)
 {
-    if (pool->flags & APE_SOCKET_JOB_ACTIVE) {
-        switch (pool->flags & ~(APE_POOL_ALL_FLAGS | APE_SOCKET_JOB_ACTIVE)) {
-            case APE_SOCKET_JOB_WRITEV: {
-                ape_pool_list_t *plist = (ape_pool_list_t *)pool->ptr.data;
+    switch (pool->flags & ~(APE_POOL_ALL_FLAGS | APE_SOCKET_JOB_ACTIVE)) {
+        case APE_SOCKET_JOB_WRITEV:
+            /* A slot that wrote keeps its list of packets, empty once done */
+            if (pool->ptr.data != NULL) {
                 ape_destroy_pool_list_with_cleaner(
-                    plist, ape_socket_packet_pool_cleaner, ctx);
-            } break;
-            case APE_SOCKET_JOB_SENDFILE:
+                    (ape_pool_list_t *)pool->ptr.data,
+                    ape_socket_packet_pool_cleaner, ctx);
+            }
+            break;
+        case APE_SOCKET_JOB_SENDFILE:
+            if (pool->flags & APE_SOCKET_JOB_ACTIVE) {
                 close(pool->ptr.fd);
-                break;
-            default:
-                break;
-        }
+            }
+            break;
+        default:
+            break;
     }
 }
 
@@ -679,6 +694,40 @@ int ape_socket_destroy(ape_socket *socket)
 
 #define APE_SENDFILE_CHUNK_SIZE 65536
 
+#if (defined(__APPLE__) || defined(__FREEBSD__))
+/*
+    The file from |*offset| to its end, or until the socket takes no more :
+    0 once it's all sent, -1 otherwise (errno says why : EAGAIN to go on
+    later, from |*offset|).
+
+    The sendfile() of BSD says in its length what it sent, also when it
+    fails : until 2026-12-20 what was sent before an EAGAIN wasn't counted
+    and was sent again, and an EAGAIN before anything was sent was taken for
+    the end of the file.
+*/
+static off_t ape_socket_sendfile_bsd(ape_socket *socket, int fd, off_t *offset)
+{
+    for (;;) {
+        off_t sent = 4096;
+        int ret    = sendfile(fd, socket->s.fd, *offset, &sent, NULL, 0);
+
+        *offset += sent;
+
+        if (ret == 0) {
+            if (sent == 0) {
+                /* The end of the file */
+                return 0;
+            }
+            continue;
+        }
+
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+}
+#endif
+
 int APE_sendfile(ape_socket *socket, const char *file)
 {
     int fd;
@@ -738,20 +787,13 @@ int APE_sendfile(ape_socket *socket, const char *file)
         socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
         job              = ape_socket_job_get_slot(socket, APE_SOCKET_JOB_SENDFILE);
         job->pool.ptr.fd = fd;
+        /* From its start, whatever the slot was used for (BSD gives the offset) */
+        job->offset = 0;
 
         return 1;
     }
 #if (defined(__APPLE__) || defined(__FREEBSD__))
-    nwrite = 4096;
-    while (sendfile(fd, socket->s.fd, offset_file, &nwrite, NULL, 0) == 0
-           && nwrite != 0) {
-        offset_file += nwrite;
-        nwrite = 4096;
-    }
-
-    if (nwrite != 0) {
-        nwrite = -1;
-    }
+    nwrite = ape_socket_sendfile_bsd(socket, fd, &offset_file);
 #else
     do {
         nwrite = sendfile(socket->s.fd, fd, NULL, 4096);
@@ -1191,16 +1233,8 @@ int ape_socket_do_jobs(ape_socket *socket)
             case APE_SOCKET_JOB_SENDFILE: {
                 off_t nwrite = 4096;
 #if (defined(__APPLE__) || defined(__FREEBSD__))
-                while (sendfile(job->pool.ptr.fd, socket->s.fd, job->offset,
-                                &nwrite, NULL, 0)
-                           == 0
-                       && nwrite != 0) {
-                    job->offset += nwrite;
-                    nwrite = 4096;
-                }
-                if (nwrite != 0) {
-                    nwrite = -1;
-                }
+                nwrite = ape_socket_sendfile_bsd(socket, job->pool.ptr.fd,
+                                                 &job->offset);
 #else
                 do {
                     nwrite
@@ -1230,9 +1264,21 @@ int ape_socket_do_jobs(ape_socket *socket)
         }
 
         job->pool.flags &= ~APE_SOCKET_JOB_ACTIVE;
-        job = (ape_socket_jobs_t *)ape_pool_head_to_current(&socket->jobs);
-
         njobsdone++;
+
+        /*
+            The jobs that wait are the ones from the head to the current
+            slot. Once the last one is done the head is the current slot,
+            which the next job takes. Otherwise the slot done goes after
+            the spare ones, and the next job is the head. (Until 2026-12-20
+            the slot done became the current one: the next write that had
+            to wait went in a slot this loop never reached.)
+        */
+        if (job == (ape_socket_jobs_t *)socket->jobs.current) {
+            break;
+        }
+
+        job = (ape_socket_jobs_t *)ape_pool_head_to_queue(&socket->jobs);
     }
 
     return njobsdone;
@@ -1701,21 +1747,41 @@ static ape_socket_jobs_t *ape_socket_job_get_slot(ape_socket *socket, int type)
     ape_socket_jobs_t *jobs = (ape_socket_jobs_t *)socket->jobs.current;
 
     /* If we request a write job we can push the data to the iov list */
-    if ((type == APE_SOCKET_JOB_WRITEV
-         && (jobs->pool.flags & APE_SOCKET_JOB_WRITEV))
-        || !(jobs->pool.flags & APE_SOCKET_JOB_ACTIVE)) {
-
-        jobs->pool.flags |= APE_SOCKET_JOB_ACTIVE | type;
+    if (type == APE_SOCKET_JOB_WRITEV
+        && (jobs->pool.flags & APE_SOCKET_JOB_ACTIVE)
+        && (jobs->pool.flags & APE_SOCKET_JOB_WRITEV)) {
 
         return jobs;
     }
 
-    jobs = (ape_socket_jobs_t *)(jobs == (ape_socket_jobs_t *)socket->jobs.queue
-                                     ? ape_grow_pool(&socket->jobs, 2)
-                                     : jobs->pool.next);
+    if (jobs->pool.flags & APE_SOCKET_JOB_ACTIVE) {
+        jobs = (ape_socket_jobs_t *)(jobs == (ape_socket_jobs_t *)socket->jobs.queue
+                                         ? ape_grow_pool(&socket->jobs, 2)
+                                         : jobs->pool.next);
 
-    socket->jobs.current = (ape_pool_t *)jobs;
-    jobs->pool.flags |= APE_SOCKET_JOB_ACTIVE | type;
+        socket->jobs.current = (ape_pool_t *)jobs;
+    }
+
+    /*
+        A slot gets the type of its new job only (until 2026-12-20 it kept the
+        one before too: a slot that sent a file then had to write was neither,
+        and what it had to write was dropped). A slot that wrote keeps its
+        list of packets, empty, which is only of use to another write.
+    */
+    if ((jobs->pool.flags & APE_SOCKET_JOB_WRITEV) && jobs->pool.ptr.data != NULL
+        && type != APE_SOCKET_JOB_WRITEV) {
+
+        ape_destroy_pool_list_with_cleaner((ape_pool_list_t *)jobs->pool.ptr.data,
+                                           ape_socket_packet_pool_cleaner, socket);
+    }
+
+    if (!(jobs->pool.flags & APE_SOCKET_JOB_WRITEV)
+        || type != APE_SOCKET_JOB_WRITEV) {
+        jobs->pool.ptr.data = NULL;
+    }
+
+    jobs->pool.flags = (jobs->pool.flags & APE_POOL_ALL_FLAGS)
+                       | APE_SOCKET_JOB_ACTIVE | type;
 
     return jobs;
 }
