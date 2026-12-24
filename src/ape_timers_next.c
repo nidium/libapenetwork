@@ -480,8 +480,12 @@ static void timers_destroy(ape_timers *timers, int unprotected_only)
             continue;
         }
 
-        /* Another timer takes its place in the heap */
+        /*
+            Another timer takes its place in the heap, or the place of one before it, which was seen already :
+            from the start again (the timers that stay are few)
+        */
         ape_timer_destroy(timers, cur);
+        i = 0;
     }
 
     for (cur = timers->pending; cur != NULL; cur = next) {

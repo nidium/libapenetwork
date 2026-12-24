@@ -446,3 +446,54 @@ TEST(TimersNg, IntervalWithoutDrift)
 
     APE_destroy(g_ape);
 }
+
+static int never_called(void *param)
+{
+    return 0;
+}
+
+static int count_deleted(void *param)
+{
+    (*static_cast<int *>(param))++;
+
+    return 0;
+}
+
+/* The ones that aren't protected all go, whatever the order they are in */
+TEST(TimersNg, DestroyUnprotected)
+{
+    unsigned int seed = 1;
+
+    for (int round = 0; round < 500; round++) {
+        ape_global *g_ape = APE_init();
+        int deleted = 0, unprotected = 0, kept = 0;
+        const int count = 2 + round % 40;
+
+        for (int i = 0; i < count; i++) {
+            seed = seed * 1103515245 + 12345;
+
+            ape_timer_t *timer = APE_timer_create(g_ape, 1000 + (seed >> 16) % 5000, never_called, &deleted);
+
+            APE_timer_setclearfunc(timer, count_deleted);
+
+            if ((seed >> 8) % 3) {
+                APE_timer_unprotect(timer);
+                unprotected++;
+            } else {
+                kept++;
+            }
+        }
+
+        const size_t before = g_ape->timersng.heap_len;
+
+        APE_timers_destroy_unprotected(g_ape);
+
+        EXPECT_EQ(deleted, unprotected);
+        EXPECT_EQ(g_ape->timersng.heap_len, before - unprotected);
+
+        APE_timers_destroy_all(g_ape);
+        EXPECT_EQ(deleted, unprotected + kept);
+
+        APE_destroy(g_ape);
+    }
+}
