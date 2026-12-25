@@ -143,14 +143,14 @@ TEST(TimersNg, Interval)
 
 
 #include <vector>
-#include <time.h>
+#include <chrono>
+#include <thread>
 
 static uint64_t test_now_ns()
 {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-
-    return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
 static int stop_loop(void *param)
@@ -397,8 +397,7 @@ static int interval_cb(void *param)
     st->times.push_back(test_now_ns() - st->start);
 
     // Some work : the next call must not be delayed by it
-    struct timespec ts = { 0, 1500000 };
-    nanosleep(&ts, NULL);
+    std::this_thread::sleep_for(std::chrono::microseconds(1500));
 
     if (st->times.size() == 20) {
         APE_loop_stop();

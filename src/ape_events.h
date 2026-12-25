@@ -15,6 +15,9 @@
 #ifdef USE_EPOLL_HANDLER
 #include <sys/epoll.h>
 #endif
+#ifdef USE_WEPOLL_HANDLER
+#include <wepoll.h>
+#endif
 
 #include "ape_hash.h"
 
@@ -34,7 +37,8 @@ typedef enum {
     EVENT_EPOLL,   /* Linux */
     EVENT_KQUEUE,  /* BSD */
     EVENT_DEVPOLL, /* Solaris */
-    EVENT_POLL     /* POSIX */
+    EVENT_POLL,    /* POSIX */
+    EVENT_WEPOLL   /* Windows */
 } fdevent_handler_t;
 
 typedef enum {
@@ -43,9 +47,13 @@ typedef enum {
     APE_EVENT_WAKEUP /* APE_loop_wakeup() was called */
 } ape_event_t;
 
+/* ape_event_descriptor.flags, used by the handler */
+#define APE_EVD_WANT_WRITE 0x01 /* wepoll : EPOLLOUT asked for */
+
 typedef struct {
     int fd;
     ape_event_t type;
+    int flags;
 } ape_event_descriptor;
 
 struct _ape_fd_delegate {
@@ -80,6 +88,10 @@ struct _fdevent {
 #elif defined USE_EPOLL_HANDLER
     struct epoll_event *events;
     int epoll_fd;
+#elif defined USE_WEPOLL_HANDLER
+    struct epoll_event *events;
+    HANDLE epoll_handle;
+    int wakeup_send_fd; /* The other socket of wakeup_evd */
 #endif
     int basemem;               /* Number of elements in events */
     int nfd;                   /* Number of managed file descriptor */
@@ -97,6 +109,11 @@ int events_init(ape_global *ape);
 int events_add(ape_event_descriptor *evd, int bitadd, ape_global *ape);
 int events_mod(ape_event_descriptor *evd, int bitadd, ape_global *ape);
 int events_del(int fd, ape_global *ape);
+/*
+    A write on |evd| would block : tell it when it is writable again. Nothing
+    to do with the edge triggered handlers (kqueue, epoll), which already do.
+*/
+void events_want_write(ape_event_descriptor *evd, ape_global *ape);
 ape_event_descriptor *events_get_current_evd(struct _fdevent *ev, int i);
 int events_poll(struct _fdevent *ev, int64_t timeout_ns);
 void events_shrink(struct _fdevent *ev);
@@ -104,6 +121,7 @@ void events_setsize(struct _fdevent *ev, int size);
 
 int event_kqueue_init(struct _fdevent *ev);
 int event_epoll_init(struct _fdevent *ev);
+int event_wepoll_init(struct _fdevent *ev);
 int events_revent(struct _fdevent *ev, int i);
 void events_destroy(struct _fdevent *ev);
 

@@ -11,7 +11,9 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 
 #include <openssl/evp.h>
 #include <openssl/sha.h>
@@ -33,7 +35,12 @@ static uint32_t ape_random32(ape_global *ape)
 {
     uint32_t ret;
 
+#ifdef _WIN32
+    (void)ape;
+    ape_random_bytes(&ret, sizeof(uint32_t));
+#else
     read(ape->urandom_fd, &ret, sizeof(uint32_t));
+#endif
 
     return ret;
 }

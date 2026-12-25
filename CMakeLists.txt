@@ -10,6 +10,9 @@
 # The including project can give c-ares (Linux), OpenSSL, zlib and LZ4 in a target named
 # "apenetwork-deps" (and gtest in GTest::gtest_main). The ones of the system are used
 # otherwise.
+#
+# On Windows, the events are polled by wepoll (https://github.com/piscisaureus/wepoll) :
+# APENETWORK_WEPOLL_DIR is the directory of wepoll.c and wepoll.h.
 
 cmake_minimum_required(VERSION 3.25)
 project(libapenetwork LANGUAGES C CXX)
@@ -37,12 +40,14 @@ add_library(apenetwork STATIC
     src/ape_dns.c
     src/ape_event_epoll.c
     src/ape_event_kqueue.c
+    src/ape_event_wepoll.c
     src/ape_events.c
     src/ape_events_loop.c
     src/ape_hash.c
     src/ape_log.c
     src/ape_netlib.c
     src/ape_pool.c
+    src/ape_port_windows.c
     src/ape_socket.c
     src/ape_ssl.c
     src/ape_timers_next.c
@@ -61,6 +66,18 @@ endif()
 if(APPLE)
     # The certificates of servers are checked by the system (ape_ssl.c : SecTrust)
     target_link_libraries(apenetwork PUBLIC "-framework Security" "-framework CoreFoundation")
+endif()
+if(WIN32)
+    set(APENETWORK_WEPOLL_DIR "" CACHE PATH "Directory of wepoll.c and wepoll.h")
+    if(NOT EXISTS "${APENETWORK_WEPOLL_DIR}/wepoll.c")
+        message(FATAL_ERROR "wepoll not found : set APENETWORK_WEPOLL_DIR")
+    endif()
+    target_sources(apenetwork PRIVATE ${APENETWORK_WEPOLL_DIR}/wepoll.c)
+    target_include_directories(apenetwork PUBLIC ${APENETWORK_WEPOLL_DIR})
+    target_compile_definitions(apenetwork PUBLIC
+        # open(), strerror()... : what POSIX names, without the warnings
+        _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE _WINSOCK_DEPRECATED_NO_WARNINGS)
+    target_link_libraries(apenetwork PUBLIC ws2_32 winmm bcrypt iphlpapi)
 endif()
 
 if(APENETWORK_UNIT_TESTS)

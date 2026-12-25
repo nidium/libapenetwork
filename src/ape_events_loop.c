@@ -10,9 +10,21 @@
 #include "ape_timers_next.h"
 #include "ape_events_loop.h"
 
+#ifndef _WIN32
 #include <sys/time.h>
+#include <poll.h>
+#endif
 #include <stdio.h>
 #include <stddef.h>
+#include <stdlib.h>
+
+#ifdef _WIN32
+typedef WSAPOLLFD ape_pollfd;
+#define ape_poll(fds, n, ms) WSAPoll((fds), (ULONG)(n), (ms))
+#else
+typedef struct pollfd ape_pollfd;
+#define ape_poll(fds, n, ms) poll((fds), (nfds_t)(n), (ms))
+#endif
 
 extern int ape_running;
 
@@ -81,6 +93,175 @@ int APE_loop_fd(ape_global *ape)
 #endif
 }
 
+/*
+    The events |bitev| (EVENT_READ, EVENT_WRITE) of |cursocket|, as the loop
+    handles them : accept, read, the jobs waiting to be written, connected
+*/
+static void ape_loop_dispatch_socket(ape_global *ape,
+                                     ape_socket *cursocket,
+                                     int bitev)
+{
+    int fd = cursocket->s.fd;
+
+    if (cursocket->states.type == APE_SOCKET_TP_SERVER) {
+        if (bitev & EVENT_READ) {
+            if (cursocket->states.proto == APE_SOCKET_PT_TCP
+                || cursocket->states.proto == APE_SOCKET_PT_SSL) {
+                ape_socket_accept(cursocket);
+            } else {
+                ape_socket_read_udp(cursocket);
+            }
+        }
+    } else if (cursocket->states.type == APE_SOCKET_TP_CLIENT) {
+        /* unset this before READ event because read can invoke
+         * writes */
+        if (bitev & EVENT_WRITE) {
+            cursocket->states.flags &= ~APE_SOCKET_WOULD_BLOCK;
+        }
+
+        if (cursocket->states.proto != APE_SOCKET_PT_UDP && (bitev & EVENT_READ)
+            && ape_socket_read(cursocket) == -1) {
+
+            /* ape_socket is planned to be released after the
+             * for block */
+            return;
+        } else if (cursocket->states.proto == APE_SOCKET_PT_UDP
+                   && (bitev & EVENT_READ)) {
+
+            ape_socket_read_udp(cursocket);
+        }
+
+        if (bitev & EVENT_WRITE) {
+            if (cursocket->states.state == APE_SOCKET_ST_ONLINE
+                && !(cursocket->states.flags & APE_SOCKET_WOULD_BLOCK)) {
+
+                /*
+                    Execute the jobs list.
+                    If the job list is done (returns 1), call
+                   drain callback.
+                */
+                // APE_DEBUG("libapenetwork", "[Loop] Do job...%d\n",
+                // (cursocket->states.events_flags &
+                // EVENT_WRITE));
+                if (ape_socket_do_jobs(cursocket) == 1
+                    && cursocket->callbacks.on_drain != NULL) {
+                    cursocket->callbacks.on_drain(cursocket, ape,
+                                                  cursocket->callbacks.arg);
+                }
+
+            } else if (cursocket->states.state == APE_SOCKET_ST_PROGRESS) {
+                int ret;
+                /* An int : Winsock fails with less */
+                int serror           = 0;
+                socklen_t serror_len = sizeof(serror);
+
+                if ((ret = getsockopt(fd, SOL_SOCKET, SO_ERROR, &serror,
+                                      &serror_len))
+                        == 0
+                    && serror == 0) {
+
+                    cursocket->states.state = APE_SOCKET_ST_ONLINE;
+
+                    ape_socket_connected(cursocket);
+
+                } else {
+                    ape_socket_destroy(cursocket);
+                }
+            }
+        }
+    } /* else if (cursocket->states.type ==
+     APE_SOCKET_TP_UNKNOWN) {
+
+     }*/
+}
+
+int APE_loop_run_sockets(ape_global *ape,
+                         ape_socket **sockets,
+                         int count,
+                         int timeout_ms)
+{
+    ape_pollfd stackfds[16];
+    ape_socket *stacksockets[16];
+    ape_pollfd *fds     = stackfds;
+    ape_socket **polled = stacksockets;
+    int i, n = 0, nfd, handled = 0;
+
+    if (count > 16) {
+        fds    = malloc(sizeof(*fds) * count);
+        polled = malloc(sizeof(*polled) * count);
+        if (fds == NULL || polled == NULL) {
+            free(fds);
+            free(polled);
+            return -1;
+        }
+    }
+
+    for (i = 0; i < count; i++) {
+        ape_socket *socket = sockets[i];
+
+        /* Closed : its descriptor is gone (the memory stays until the timers run) */
+        if (socket == NULL || socket->states.state == APE_SOCKET_ST_OFFLINE
+            || socket->states.state == APE_SOCKET_ST_SHUTDOWN) {
+            continue;
+        }
+
+        fds[n].fd      = socket->s.fd;
+        fds[n].events  = POLLIN;
+        fds[n].revents = 0;
+
+        /* Writable only matters when something waits to be written, or to
+           know a connection is established (the loop asks for the same) */
+        if (socket->states.type == APE_SOCKET_TP_CLIENT
+            && ((socket->states.flags & APE_SOCKET_WOULD_BLOCK)
+                || socket->states.state == APE_SOCKET_ST_PROGRESS)) {
+            fds[n].events |= POLLOUT;
+        }
+
+        polled[n++] = socket;
+    }
+
+    if (n == 0) {
+        handled = 0;
+        goto done;
+    }
+
+    nfd = ape_poll(fds, n, timeout_ms < 0 ? -1 : timeout_ms);
+
+    if (nfd < 0) {
+        handled = -1;
+        goto done;
+    }
+
+    for (i = 0; i < n && nfd > 0; i++) {
+        int bitev = 0;
+
+        if (fds[i].revents == 0) {
+            continue;
+        }
+
+        if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+            bitev |= EVENT_READ;
+        }
+        if (fds[i].revents & POLLOUT) {
+            bitev |= EVENT_WRITE;
+        }
+
+        /* Closed by the events of a socket before it in the list */
+        if (bitev && polled[i]->states.state != APE_SOCKET_ST_OFFLINE) {
+            ape_loop_dispatch_socket(ape, polled[i], bitev);
+            handled++;
+        }
+    }
+
+done:
+    if (fds != stackfds) {
+        free(fds);
+        free(polled);
+    }
+
+    return handled;
+}
+
 int64_t APE_loop_step(ape_global *ape, int64_t nexttimeout)
 {
     int nfd, fd, bitev;
@@ -117,82 +298,7 @@ int64_t APE_loop_step(ape_global *ape, int64_t nexttimeout)
 
         switch (evd->type) {
             case APE_EVENT_SOCKET:
-                if (cursocket->states.type == APE_SOCKET_TP_SERVER) {
-                    if (bitev & EVENT_READ) {
-                        if (cursocket->states.proto == APE_SOCKET_PT_TCP
-                            || cursocket->states.proto
-                                   == APE_SOCKET_PT_SSL) {
-                            ape_socket_accept(cursocket);
-                        } else {
-                            ape_socket_read_udp(cursocket);
-                        }
-                    }
-                } else if (cursocket->states.type == APE_SOCKET_TP_CLIENT) {
-                    /* unset this before READ event because read can invoke
-                     * writes */
-                    if (bitev & EVENT_WRITE) {
-                        cursocket->states.flags &= ~APE_SOCKET_WOULD_BLOCK;
-                    }
-
-                    if (cursocket->states.proto != APE_SOCKET_PT_UDP
-                        && (bitev & EVENT_READ)
-                        && ape_socket_read(cursocket) == -1) {
-
-                        /* ape_socket is planned to be released after the
-                         * for block */
-                        continue;
-                    } else if (cursocket->states.proto == APE_SOCKET_PT_UDP
-                               && (bitev & EVENT_READ)) {
-
-                        ape_socket_read_udp(cursocket);
-                    }
-
-                    if (bitev & EVENT_WRITE) {
-                        if (cursocket->states.state == APE_SOCKET_ST_ONLINE
-                            && !(cursocket->states.flags
-                                 & APE_SOCKET_WOULD_BLOCK)) {
-
-                            /*
-                                Execute the jobs list.
-                                If the job list is done (returns 1), call
-                               drain callback.
-                            */
-                            // APE_DEBUG("libapenetwork", "[Loop] Do job...%d\n",
-                            // (cursocket->states.events_flags &
-                            // EVENT_WRITE));
-                            if (ape_socket_do_jobs(cursocket) == 1
-                                && cursocket->callbacks.on_drain != NULL) {
-                                cursocket->callbacks.on_drain(
-                                    cursocket, ape,
-                                    cursocket->callbacks.arg);
-                            }
-
-                        } else if (cursocket->states.state
-                                   == APE_SOCKET_ST_PROGRESS) {
-                            int ret;
-                            char serror          = '\0';
-                            socklen_t serror_len = sizeof(serror);
-
-                            if ((ret = getsockopt(fd, SOL_SOCKET, SO_ERROR,
-                                                  &serror, &serror_len))
-                                    == 0
-                                && serror == 0) {
-
-                                cursocket->states.state
-                                    = APE_SOCKET_ST_ONLINE;
-
-                                ape_socket_connected(cursocket);
-
-                            } else {
-                                ape_socket_destroy(cursocket);
-                            }
-                        }
-                    }
-                } /* else if (cursocket->states.type ==
-                 APE_SOCKET_TP_UNKNOWN) {
-
-                 }*/
-
+                ape_loop_dispatch_socket(ape, cursocket, bitev);
                 break;
             case APE_EVENT_DELEGATE:
                 ((struct _ape_fd_delegate *)evd)

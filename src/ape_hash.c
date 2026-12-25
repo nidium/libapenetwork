@@ -8,9 +8,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include "ape_hash.h"
+
+/* strcasecmp() is _stricmp() for Windows */
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#define strncasecmp _strnicmp
+#else
+#include <strings.h>
+#endif
 
 #include <sys/types.h>
 #include <sys/stat.h>

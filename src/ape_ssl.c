@@ -4,7 +4,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <strings.h>
+#endif
 #include <time.h>
 
 #include <openssl/ssl.h>
@@ -13,6 +15,10 @@
 
 #ifdef __APPLE__
 #include <Security/Security.h>
+#elif defined _WIN32
+#include <windows.h>
+#include <wincrypt.h>
+#pragma comment(lib, "crypt32.lib")
 #endif
 
 /*
@@ -389,6 +395,38 @@ static int ape_ssl_system_verify(X509_STORE_CTX *store, void *arg)
     As usual with OpenSSL, the SSL_CERT_FILE and SSL_CERT_DIR environment variables
     replace the authorities of the system.
 */
+#ifdef _WIN32
+static int ape_ssl_load_windows_root_store(SSL_CTX *ctx)
+{
+    HCERTSTORE store = CertOpenSystemStoreA(0, "ROOT");
+    X509_STORE *xstore = SSL_CTX_get_cert_store(ctx);
+    PCCERT_CONTEXT cert = NULL;
+    int loaded = 0;
+
+    if (store == NULL || xstore == NULL) {
+        if (store != NULL) {
+            CertCloseStore(store, 0);
+        }
+        return 0;
+    }
+
+    while ((cert = CertEnumCertificatesInStore(store, cert)) != NULL) {
+        const unsigned char *der = cert->pbCertEncoded;
+        X509 *x509 = d2i_X509(NULL, &der, cert->cbCertEncoded);
+        if (x509 != NULL) {
+            if (X509_STORE_add_cert(xstore, x509) == 1) {
+                loaded++;
+            }
+            X509_free(x509);
+        }
+    }
+
+    CertCloseStore(store, 0);
+    ERR_clear_error();
+    return loaded;
+}
+#endif
+
 static void ape_ssl_load_authorities(SSL_CTX *ctx)
 {
     int i;
@@ -408,13 +446,20 @@ static void ape_ssl_load_authorities(SSL_CTX *ctx)
                     file != NULL ? file : dir);
         }
     } else {
-        for (i = 0; ca_files[i] != NULL; i++) {
-            if (SSL_CTX_load_verify_locations(ctx, ca_files[i], NULL) == 1) {
-                break;
+        int loaded = 0;
+#ifdef _WIN32
+        loaded = ape_ssl_load_windows_root_store(ctx) > 0;
+#endif
+        if (!loaded) {
+            for (i = 0; ca_files[i] != NULL; i++) {
+                if (SSL_CTX_load_verify_locations(ctx, ca_files[i], NULL) == 1) {
+                    loaded = 1;
+                    break;
+                }
             }
         }
 
-        if (ca_files[i] == NULL) {
+        if (!loaded) {
             fprintf(stderr, "[SSL] The certificates of the system haven't been found, "
                             "set SSL_CERT_FILE\n");
         }

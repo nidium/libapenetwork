@@ -10,9 +10,11 @@
 #include "ape_ssl.h"
 #include <stdint.h>
 #include <stdio.h>
+#ifndef _WIN32
 #include <sys/time.h>
 #include <unistd.h>
 #include <sys/uio.h>
+#endif
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <fcntl.h>
@@ -57,6 +59,24 @@ static __inline int setnonblocking(int fd)
 #ifndef SHUT_RDWR
 #define SHUT_RDWR 2
 #endif
+
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
+#ifdef _WIN32
+#define writev(fd, iov, iovcnt) ape_writev((fd), (iov), (iovcnt))
+#endif
+
+/*
+    A write would block : the socket waits until it is writable. The handler of
+    Windows (wepoll) is told, see events_want_write().
+*/
+static __inline void ape_socket_would_block(ape_socket *socket)
+{
+    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+    events_want_write(&socket->s, socket->ape);
+}
 
 int _nco = 0, _ndec = 0;
 
@@ -278,8 +298,18 @@ int APE_socket_listen(ape_socket *socket, uint16_t port, const char *local_ip,
     addr.sin_addr.s_addr = inet_addr(local_ip);
     memset(&(addr.sin_zero), '\0', 8);
 
+#ifdef _WIN32
+    /*
+        SO_REUSEADDR of Windows lets a second socket listen on the same port
+        (it isn't the one of POSIX, which only allows TIME_WAIT) : two servers
+        would share a port without any error. SO_EXCLUSIVEADDRUSE refuses it.
+    */
+    setsockopt(socket->s.fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, &reuse_addr,
+               sizeof(int));
+#else
     setsockopt(socket->s.fd, SOL_SOCKET, SO_REUSEADDR, &reuse_addr,
                sizeof(int));
+#endif
 #ifdef SO_REUSEPORT
     if (reuse_port
         && setsockopt(socket->s.fd, SOL_SOCKET, SO_REUSEPORT, &reuse_port,
@@ -395,7 +425,8 @@ retry_connect:
     }
 
     if (connect(socket->s.fd, punaddr, sizeof(struct sockaddr)) == -1
-        && (SOCKERRNO != EWOULDBLOCK && SOCKERRNO != EINPROGRESS)) {
+        && (SOCKERRNO != EWOULDBLOCK && SOCKERRNO != EAGAIN
+            && SOCKERRNO != EINPROGRESS)) {
         APE_ERROR("libapenetwork", "[Socket] connect() error(%d) on %d : %s (retry : %d)\n",
                SOCKERRNO, socket->s.fd, strerror(SOCKERRNO), ntry);
 
@@ -741,12 +772,17 @@ int APE_sendfile(ape_socket *socket, const char *file)
     /* The file goes after what was written before it */
     ape_socket_cork_flush(socket);
 
-    if ((fd = open(file, O_RDONLY)) == -1) {
+    if ((fd = open(file, O_RDONLY | O_BINARY)) == -1) {
         APE_ERROR("libapenetwork", "[Socket] Failed to open %s - %s\n", file, strerror(errno));
         return 0;
     }
 
+#ifdef APE_NO_SENDFILE
+    /* No sendfile() (Windows) : always sent as data */
+    if (1) {
+#else
     if (APE_SOCKET_ISSECURE(socket) || APE_SOCKET_IS_LZ4(socket, tx)) {
+#endif
         /*
             sendfile() writes on the descriptor : the file would be sent in
             clear in the middle of the TLS (or compressed) stream. Send its
@@ -784,7 +820,7 @@ int APE_sendfile(ape_socket *socket, const char *file)
     if ((socket->states.flags & APE_SOCKET_WOULD_BLOCK)
         || (socket->jobs.head->flags & APE_SOCKET_JOB_ACTIVE)) {
 
-        socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+        ape_socket_would_block(socket);
         job              = ape_socket_job_get_slot(socket, APE_SOCKET_JOB_SENDFILE);
         job->pool.ptr.fd = fd;
         /* From its start, whatever the slot was used for (BSD gives the offset) */
@@ -792,7 +828,11 @@ int APE_sendfile(ape_socket *socket, const char *file)
 
         return 1;
     }
-#if (defined(__APPLE__) || defined(__FREEBSD__))
+#if defined(APE_NO_SENDFILE)
+    /* Not reached */
+    nwrite = -1;
+    errno  = ENOSYS;
+#elif (defined(__APPLE__) || defined(__FREEBSD__))
     nwrite = ape_socket_sendfile_bsd(socket, fd, &offset_file);
 #else
     do {
@@ -800,7 +840,7 @@ int APE_sendfile(ape_socket *socket, const char *file)
     } while (nwrite > 0);
 #endif
     if (nwrite == -1 && errno == EAGAIN) {
-        socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+        ape_socket_would_block(socket);
         job              = ape_socket_job_get_slot(socket, APE_SOCKET_JOB_SENDFILE);
         job->pool.ptr.fd = fd;
         /* BSD/OSX require offset */
@@ -965,7 +1005,7 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
                         TODO: check SSL_MODE_ENABLE_PARTIAL_WRITE for
                         more granulated buffer.
                     */
-                    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+                    ape_socket_would_block(socket);
 
                     ape_socket_queue_data(socket, data, len, 0, data_type);
                     return len;
@@ -1042,7 +1082,7 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
 
             if ((n = swrite(socket->s.fd, data + t_bytes, r_bytes)) < 0) {
                 if (SOCKERRNO == EAGAIN && r_bytes != 0) {
-                    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+                    ape_socket_would_block(socket);
                     ape_socket_queue_data(socket, data, len, t_bytes,
                                           data_type);
                     return r_bytes;
@@ -1154,8 +1194,7 @@ int ape_socket_do_jobs(ape_socket *socket)
                                 case SSL_ERROR_WANT_WRITE:
                                 case SSL_ERROR_WANT_READ:
                                     socket->SSL.need_write = 1;
-                                    socket->states.flags
-                                        |= APE_SOCKET_WOULD_BLOCK;
+                                    ape_socket_would_block(socket);
                                     return 0;
                                 default:
                                     APE_socket_shutdown_now(socket);
@@ -1186,7 +1225,7 @@ int ape_socket_do_jobs(ape_socket *socket)
                 rewrite:
                     if ((n = writev(socket->s.fd, chunks, i)) == -1) {
                         if (errno == EAGAIN) {
-                            socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+                            ape_socket_would_block(socket);
                             return 0;
                         } else if (errno == EINTR) {
                             goto rewrite;
@@ -1232,7 +1271,11 @@ int ape_socket_do_jobs(ape_socket *socket)
             }
             case APE_SOCKET_JOB_SENDFILE: {
                 off_t nwrite = 4096;
-#if (defined(__APPLE__) || defined(__FREEBSD__))
+#if defined(APE_NO_SENDFILE)
+                /* Not reached : APE_sendfile() never makes such a job */
+                nwrite = -1;
+                errno  = ENOSYS;
+#elif (defined(__APPLE__) || defined(__FREEBSD__))
                 nwrite = ape_socket_sendfile_bsd(socket, job->pool.ptr.fd,
                                                  &job->offset);
 #else
@@ -1243,7 +1286,7 @@ int ape_socket_do_jobs(ape_socket *socket)
 #endif
                 /* Job not finished */
                 if (nwrite == -1 && errno == EAGAIN) {
-                    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+                    ape_socket_would_block(socket);
                     return 0;
                 }
 /* Job finished */
@@ -1375,16 +1418,17 @@ int ape_socket_connected(void *arg)
 
 int ape_socket_accept(ape_socket *socket)
 {
-    int fd, sin_size = sizeof(struct sockaddr_in);
+    int fd;
+    socklen_t sin_size = sizeof(struct sockaddr_in);
     struct sockaddr_in their_addr;
     ape_socket *client;
 
     while (1) { /* walk through backlog */
         fd = accept(socket->s.fd, (struct sockaddr *)&their_addr,
-                    (unsigned int *)&sin_size);
+                    &sin_size);
 
         if (fd == -1) {
-            if (errno == EINTR) continue;
+            if (SOCKERRNO == EINTR) continue;
             /* TODO : case ECONNABORTED */
             break;
         }
@@ -1468,10 +1512,12 @@ int ape_socket_write_udp(ape_socket *from, const char *data, size_t len,
                      sizeof(addr));
 
     if (ret == -1) {
-        APE_WARN("libapenetwork", "[Socket] UDP I/O Error (%d): %s\n", errno,
-               strerror(errno));
+        int err = SOCKERRNO;
 
-        if (errno == EAGAIN) {
+        APE_WARN("libapenetwork", "[Socket] UDP I/O Error (%d): %s\n", err,
+               strerror(err));
+
+        if (err == EAGAIN) {
             APE_DEBUG("libapenetwork", "[Socket] EAGAIN on UDP sendto()\n");
         }
     }
@@ -1685,12 +1731,12 @@ int ape_socket_read(ape_socket *socket)
         } else {
 
         socket_reread:
-            nread = read(socket->s.fd,
-                         socket->data_in.data + socket->data_in.used,
-                         socket->data_in.size - socket->data_in.used);
+            nread = sread(socket->s.fd,
+                          socket->data_in.data + socket->data_in.used,
+                          socket->data_in.size - socket->data_in.used);
 
             if (nread == -1) {
-                switch (errno) {
+                switch (SOCKERRNO) {
                     case EINTR:
                         goto socket_reread;
                     case EAGAIN:
