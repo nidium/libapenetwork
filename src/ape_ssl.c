@@ -1,3 +1,4 @@
+#include "ape_common.h"
 #include "ape_ssl.h"
 #include "ape_log.h"
 
@@ -9,16 +10,18 @@
 #endif
 #include <time.h>
 
+#ifdef _WIN32
+/* Before OpenSSL, which removes the macros they share (X509_NAME) */
+#include <windows.h>
+#include <wincrypt.h>
+#endif
+
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
 
 #ifdef __APPLE__
 #include <Security/Security.h>
-#elif defined _WIN32
-#include <windows.h>
-#include <wincrypt.h>
-#pragma comment(lib, "crypt32.lib")
 #endif
 
 /*
@@ -270,13 +273,15 @@ ape_ssl_t *ape_ssl_init_ctx(const char *cert, const char *key)
     return ssl;
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
 /* SSL_CERT_FILE or SSL_CERT_DIR is set : OpenSSL checks the certificates against them, as elsewhere */
 static int ape_ssl_authorities_given(void)
 {
     return getenv(X509_get_default_cert_file_env()) != NULL || getenv(X509_get_default_cert_dir_env()) != NULL;
 }
+#endif
 
+#ifdef __APPLE__
 /*
     On Apple's systems (macOS, iOS) the certificate of a server is checked by the system, not by OpenSSL
     against a file : its trust store, with the authorities the user added (iOS has no file of them), and what
@@ -391,49 +396,158 @@ static int ape_ssl_system_verify(X509_STORE_CTX *store, void *arg)
 }
 #endif
 
+#ifdef _WIN32
+/*
+    On Windows, the system says if the authorities are trusted : its store only has the ones that were
+    already met, the others are fetched from Microsoft when a certificate needs them, by
+    CertGetCertificateChain(). A copy of the store given to OpenSSL would refuse them. The revocations aren't looked at, as on Linux : each new server
+    would wait for the one of its authority.
+
+    It waits for its answer, as SecTrust does on Apple's systems.
+*/
+static int ape_ssl_error_of(DWORD status, X509 *leaf)
+{
+    if (status & CERT_TRUST_IS_REVOKED) {
+        return X509_V_ERR_CERT_REVOKED;
+    }
+
+    if (status & CERT_TRUST_IS_NOT_TIME_VALID) {
+        int error = X509_V_OK;
+
+        /* (valid itself : it's an authority that isn't) */
+        return X509_check_certificate_times(NULL, leaf, &error) == 1 || error == X509_V_OK
+                   ? X509_V_ERR_CERT_HAS_EXPIRED
+                   : error;
+    }
+
+    if (X509_check_issued(leaf, leaf) == X509_V_OK) {
+        return X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT;
+    }
+
+    return X509_V_ERR_CERT_UNTRUSTED;
+}
+
+static PCCERT_CONTEXT ape_ssl_store_add(HCERTSTORE store, X509 *certificate)
+{
+    unsigned char *der    = NULL;
+    int length            = i2d_X509(certificate, &der);
+    PCCERT_CONTEXT added = NULL;
+
+    if (length > 0) {
+        CertAddEncodedCertificateToStore(store, X509_ASN_ENCODING, der, (DWORD)length, CERT_STORE_ADD_ALWAYS,
+                                         &added);
+    }
+
+    OPENSSL_free(der);
+
+    return added;
+}
+
+static int ape_ssl_system_verify(X509_STORE_CTX *store, void *arg)
+{
+    SSL *con              = X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx());
+    X509 *leaf            = X509_STORE_CTX_get0_cert(store);
+    STACK_OF(X509) *chain = X509_STORE_CTX_get0_untrusted(store);
+    char usage[]          = szOID_PKIX_KP_SERVER_AUTH;
+    LPSTR usages[]        = { usage };
+    int error             = X509_V_ERR_CERT_UNTRUSTED;
+    HCERTSTORE sent;
+    PCCERT_CONTEXT context;
+    PCCERT_CHAIN_CONTEXT built = NULL;
+    CERT_CHAIN_PARA para;
+    wchar_t name[256];
+    char *ip = NULL;
+    const char *host;
+    int i;
+
+    (void)arg;
+
+    /* Not checked (verify off) : nothing to ask */
+    if (con == NULL || leaf == NULL || SSL_get_verify_mode(con) == SSL_VERIFY_NONE) {
+        return 1;
+    }
+
+    if ((sent = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL)) == NULL) {
+        X509_STORE_CTX_set_error(store, X509_V_ERR_OUT_OF_MEM);
+        return 0;
+    }
+
+    /* The certificate of the server, and the others it sent */
+    context = ape_ssl_store_add(sent, leaf);
+
+    for (i = 0; i < (chain != NULL ? sk_X509_num(chain) : 0); i++) {
+        PCCERT_CONTEXT other = ape_ssl_store_add(sent, sk_X509_value(chain, i));
+
+        if (other != NULL) {
+            CertFreeCertificateContext(other);
+        }
+    }
+
+    /* The name (or address) it was asked for : ape_ssl_set_hostname() */
+    host = X509_VERIFY_PARAM_get0_host(SSL_get0_param(con), 0);
+
+    if (host == NULL) {
+        host = ip = X509_VERIFY_PARAM_get1_ip_asc(SSL_get0_param(con));
+    }
+
+    memset(&para, 0, sizeof(para));
+    para.cbSize                                         = sizeof(para);
+    para.RequestedUsage.dwType                          = USAGE_MATCH_TYPE_OR;
+    para.RequestedUsage.Usage.cUsageIdentifier          = 1;
+    para.RequestedUsage.Usage.rgpszUsageIdentifier      = usages;
+
+    /* (a name that can't be converted isn't one a certificate has) */
+    if (context != NULL && (host == NULL || MultiByteToWideChar(CP_UTF8, 0, host, -1, name, 256) > 0)
+        && CertGetCertificateChain(NULL, context, NULL, sent, &para, 0, NULL, &built)) {
+        CERT_CHAIN_POLICY_PARA policy;
+        CERT_CHAIN_POLICY_STATUS status;
+        SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl;
+
+        memset(&ssl, 0, sizeof(ssl));
+        ssl.cbSize         = sizeof(ssl);
+        ssl.dwAuthType     = AUTHTYPE_SERVER;
+        ssl.pwszServerName = host != NULL ? name : NULL;
+
+        memset(&policy, 0, sizeof(policy));
+        policy.cbSize            = sizeof(policy);
+        policy.pvExtraPolicyPara = &ssl;
+
+        memset(&status, 0, sizeof(status));
+        status.cbSize = sizeof(status);
+
+        if (built->TrustStatus.dwErrorStatus != CERT_TRUST_NO_ERROR) {
+            error = ape_ssl_error_of(built->TrustStatus.dwErrorStatus, leaf);
+        } else if (CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, built, &policy, &status)) {
+            if (status.dwError == 0) {
+                error = X509_V_OK;
+            } else if (status.dwError == (DWORD)CERT_E_CN_NO_MATCH) {
+                error = X509_V_ERR_HOSTNAME_MISMATCH;
+            }
+        }
+    }
+
+    OPENSSL_free(ip);
+    if (built != NULL) CertFreeCertificateChain(built);
+    if (context != NULL) CertFreeCertificateContext(context);
+    CertCloseStore(sent, 0);
+
+    X509_STORE_CTX_set_error(store, error);
+
+    return error == X509_V_OK;
+}
+#endif
+
 /*
     As usual with OpenSSL, the SSL_CERT_FILE and SSL_CERT_DIR environment variables
     replace the authorities of the system.
 */
-#ifdef _WIN32
-static int ape_ssl_load_windows_root_store(SSL_CTX *ctx)
-{
-    HCERTSTORE store = CertOpenSystemStoreA(0, "ROOT");
-    X509_STORE *xstore = SSL_CTX_get_cert_store(ctx);
-    PCCERT_CONTEXT cert = NULL;
-    int loaded = 0;
-
-    if (store == NULL || xstore == NULL) {
-        if (store != NULL) {
-            CertCloseStore(store, 0);
-        }
-        return 0;
-    }
-
-    while ((cert = CertEnumCertificatesInStore(store, cert)) != NULL) {
-        const unsigned char *der = cert->pbCertEncoded;
-        X509 *x509 = d2i_X509(NULL, &der, cert->cbCertEncoded);
-        if (x509 != NULL) {
-            if (X509_STORE_add_cert(xstore, x509) == 1) {
-                loaded++;
-            }
-            X509_free(x509);
-        }
-    }
-
-    CertCloseStore(store, 0);
-    ERR_clear_error();
-    return loaded;
-}
-#endif
-
 static void ape_ssl_load_authorities(SSL_CTX *ctx)
 {
     int i;
     const char *file = getenv(X509_get_default_cert_file_env());
     const char *dir  = getenv(X509_get_default_cert_dir_env());
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
     /* The system checks them (ape_ssl_system_verify()) */
     if (file == NULL && dir == NULL) {
         return;
@@ -447,15 +561,10 @@ static void ape_ssl_load_authorities(SSL_CTX *ctx)
         }
     } else {
         int loaded = 0;
-#ifdef _WIN32
-        loaded = ape_ssl_load_windows_root_store(ctx) > 0;
-#endif
-        if (!loaded) {
-            for (i = 0; ca_files[i] != NULL; i++) {
-                if (SSL_CTX_load_verify_locations(ctx, ca_files[i], NULL) == 1) {
-                    loaded = 1;
-                    break;
-                }
+        for (i = 0; ca_files[i] != NULL; i++) {
+            if (SSL_CTX_load_verify_locations(ctx, ca_files[i], NULL) == 1) {
+                loaded = 1;
+                break;
             }
         }
 
@@ -488,7 +597,7 @@ ape_ssl_t *ape_ssl_init_global_client_ctx()
     SSL_CTX_set_min_proto_version(ssl->ctx, TLS1_2_VERSION);
     SSL_CTX_set_verify(ssl->ctx, SSL_VERIFY_PEER, NULL);
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
     if (!ape_ssl_authorities_given()) {
         SSL_CTX_set_cert_verify_callback(ssl->ctx, ape_ssl_system_verify, NULL);
     }

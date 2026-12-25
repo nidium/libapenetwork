@@ -17,7 +17,8 @@ extern "C" {
 
 /*
     The status given to the callback : APE_DNS_SUCCESS, or the error of the
-    resolver (of c-ares on Linux, of dns_sd on Apple's systems).
+    resolver (of c-ares on Linux, of dns_sd on Apple's systems, of Winsock on
+    Windows).
 */
 #define APE_DNS_SUCCESS 0
 
@@ -31,7 +32,7 @@ typedef struct _ape_dns_cb_argv {
     void *arg;
     int invalidate : 4;
     int done : 4;
-    /* Apple : the query, and the list of the pending ones */
+    /* Apple, Windows : the query, and the list of the pending ones */
     void *query;
     struct _ape_dns_cb_argv *prev;
     struct _ape_dns_cb_argv *next;
@@ -41,6 +42,10 @@ typedef struct _ape_dns_cb_argv {
 void ape_dns_invalidate(ape_dns_state *state);
 int ape_dns_init(ape_global *ape);
 void ape_dns_destroy(ape_global *ape);
+#ifdef _WIN32
+/* The loop was woken up : calls back for the queries that were answered */
+void ape_dns_answers(ape_global *ape);
+#endif
 
 /*
     The IPv4 address of a name. The callback can be called before it returns

@@ -15,7 +15,7 @@
 #elif defined(__APPLE__)
 #define USE_KQUEUE_HANDLER
 #elif defined(_WIN32)
-#define USE_WEPOLL_HANDLER
+#define USE_IOCP_HANDLER
 #else
 #error "No suitable IO handler found"
 #endif

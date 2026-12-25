@@ -11,8 +11,7 @@
 # "apenetwork-deps" (and gtest in GTest::gtest_main). The ones of the system are used
 # otherwise.
 #
-# On Windows, the events are polled by wepoll (https://github.com/piscisaureus/wepoll) :
-# APENETWORK_WEPOLL_DIR is the directory of wepoll.c and wepoll.h.
+# Windows 11 is needed on Windows (ProcessSocketNotifications(), see ape_event_iocp.c).
 
 cmake_minimum_required(VERSION 3.25)
 project(libapenetwork LANGUAGES C CXX)
@@ -27,8 +26,8 @@ if(NOT TARGET apenetwork-deps)
     add_library(apenetwork-deps INTERFACE)
     target_link_libraries(apenetwork-deps INTERFACE
         PkgConfig::LZ4 OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
-    # Apple's systems resolve names with the resolver of the system (ape_dns.c)
-    if(NOT APPLE)
+    # Apple's systems and Windows resolve names with their own resolver (ape_dns.c)
+    if(NOT APPLE AND NOT WIN32)
         pkg_check_modules(CARES REQUIRED IMPORTED_TARGET libcares)
         target_link_libraries(apenetwork-deps INTERFACE PkgConfig::CARES)
     endif()
@@ -40,7 +39,7 @@ add_library(apenetwork STATIC
     src/ape_dns.c
     src/ape_event_epoll.c
     src/ape_event_kqueue.c
-    src/ape_event_wepoll.c
+    src/ape_event_iocp.c
     src/ape_events.c
     src/ape_events_loop.c
     src/ape_hash.c
@@ -68,16 +67,10 @@ if(APPLE)
     target_link_libraries(apenetwork PUBLIC "-framework Security" "-framework CoreFoundation")
 endif()
 if(WIN32)
-    set(APENETWORK_WEPOLL_DIR "" CACHE PATH "Directory of wepoll.c and wepoll.h")
-    if(NOT EXISTS "${APENETWORK_WEPOLL_DIR}/wepoll.c")
-        message(FATAL_ERROR "wepoll not found : set APENETWORK_WEPOLL_DIR")
-    endif()
-    target_sources(apenetwork PRIVATE ${APENETWORK_WEPOLL_DIR}/wepoll.c)
-    target_include_directories(apenetwork PUBLIC ${APENETWORK_WEPOLL_DIR})
     target_compile_definitions(apenetwork PUBLIC
         # open(), strerror()... : what POSIX names, without the warnings
         _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE _WINSOCK_DEPRECATED_NO_WARNINGS)
-    target_link_libraries(apenetwork PUBLIC ws2_32 winmm bcrypt iphlpapi)
+    target_link_libraries(apenetwork PUBLIC ws2_32 bcrypt crypt32)
 endif()
 
 if(APENETWORK_UNIT_TESTS)

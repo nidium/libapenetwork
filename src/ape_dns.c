@@ -15,6 +15,7 @@
 #include "ape_common.h"
 #include "ape_dns.h"
 #include "ape_events.h"
+#include "ape_events_loop.h"
 
 #include <stdio.h>
 
@@ -78,7 +79,7 @@ static void dns_connection_close(ape_global *ape, int status, int notify)
         return;
     }
 
-    events_del(DNSServiceRefSockFD(dns->connection), ape);
+    events_del(&dns->io.s, ape);
     /* Deallocates the queries that share it too */
     DNSServiceRefDeallocate(dns->connection);
     dns->connection = NULL;
@@ -273,6 +274,251 @@ void ape_dns_invalidate(ape_dns_state *state)
     free(state);
 }
 
+#elif defined(_WIN32)
+
+/*
+    On Windows, the resolver of the system too (GetAddrInfoEx()) : its cache,
+    the file hosts, the servers of each network and of the VPNs, encrypted DNS.
+    A query is answered on a thread of the system, which leaves it in the list
+    of the done ones and wakes the loop up.
+*/
+struct _ape_dns
+{
+    SRWLOCK lock;
+    /* With the lock held : NULL once the loop is gone, the answers are lost */
+    ape_global *ape;
+    /* Who may use this : the loop, and the queries that have no answer */
+    int refs;
+    ape_dns_state *pending;
+    ape_dns_state *answered;
+};
+
+struct dns_win_query
+{
+    OVERLAPPED overlapped; /* First */
+    struct _ape_dns *dns;
+    ape_dns_state *state; /* Only for the loop */
+    ape_dns_state **list;
+    ADDRINFOEXW *result;
+    HANDLE cancel;
+    int status;
+};
+
+static void dns_link(ape_dns_state **list, ape_dns_state *state)
+{
+    state->prev = NULL;
+    state->next = *list;
+    if (*list) {
+        (*list)->prev = state;
+    }
+    *list                                         = state;
+    ((struct dns_win_query *)state->query)->list = list;
+}
+
+static void dns_unlink(ape_dns_state *state)
+{
+    struct dns_win_query *query = state->query;
+
+    if (state->prev) {
+        state->prev->next = state->next;
+    } else {
+        *query->list = state->next;
+    }
+    if (state->next) {
+        state->next->prev = state->prev;
+    }
+    state->prev = state->next = NULL;
+}
+
+static void dns_query_free(ape_dns_state *state)
+{
+    struct dns_win_query *query = state->query;
+
+    if (query->result) {
+        FreeAddrInfoExW(query->result);
+    }
+    free(query);
+    free(state);
+}
+
+/* Any thread, without the lock */
+static void dns_unref(struct _ape_dns *dns)
+{
+    int refs;
+
+    AcquireSRWLockExclusive(&dns->lock);
+    refs = --dns->refs;
+    ReleaseSRWLockExclusive(&dns->lock);
+
+    if (refs == 0) {
+        free(dns);
+    }
+}
+
+/* A thread of the system */
+static void CALLBACK dns_answer(DWORD err, DWORD bytes, OVERLAPPED *overlapped)
+{
+    struct dns_win_query *query = (struct dns_win_query *)overlapped;
+    struct _ape_dns *dns        = query->dns;
+    ape_dns_state *state        = query->state;
+
+    (void)bytes;
+
+    AcquireSRWLockExclusive(&dns->lock);
+    query->status = (int)err;
+    dns_unlink(state);
+
+    if (dns->ape != NULL) {
+        dns_link(&dns->answered, state);
+        /* With the lock held : the loop can't go away meanwhile */
+        APE_loop_wakeup(dns->ape);
+    } else {
+        dns_query_free(state);
+    }
+    ReleaseSRWLockExclusive(&dns->lock);
+
+    dns_unref(dns);
+}
+
+/* The loop : calls back for a query that has its answer, and frees it */
+static void dns_finish(ape_dns_state *state)
+{
+    struct dns_win_query *query = state->query;
+    char ip[INET_ADDRSTRLEN];
+    const char *found = NULL;
+    ADDRINFOEXW *info;
+
+    for (info = query->status == 0 ? query->result : NULL;
+         info != NULL && found == NULL; info = info->ai_next) {
+        if (info->ai_family == AF_INET) {
+            found = inet_ntop(AF_INET,
+                              &((struct sockaddr_in *)info->ai_addr)->sin_addr,
+                              ip, sizeof(ip));
+        }
+    }
+
+    if (!state->invalidate) {
+        state->callback(found, state->arg,
+                        found != NULL
+                            ? APE_DNS_SUCCESS
+                            : (query->status ? query->status : WSANO_DATA));
+    }
+
+    dns_query_free(state);
+}
+
+void ape_dns_answers(ape_global *ape)
+{
+    while (ape->dns != NULL) {
+        struct _ape_dns *dns = ape->dns;
+        ape_dns_state *state;
+
+        AcquireSRWLockExclusive(&dns->lock);
+        if ((state = dns->answered) != NULL) {
+            dns_unlink(state);
+        }
+        ReleaseSRWLockExclusive(&dns->lock);
+
+        if (state == NULL) {
+            return;
+        }
+
+        dns_finish(state);
+    }
+}
+
+int ape_dns_init(ape_global *ape)
+{
+    struct _ape_dns *dns = calloc(1, sizeof(*dns));
+
+    if ((ape->dns = dns) == NULL) {
+        return -1;
+    }
+
+    InitializeSRWLock(&dns->lock);
+    dns->ape  = ape;
+    dns->refs = 1;
+
+    return 0;
+}
+
+void ape_dns_destroy(ape_global *ape)
+{
+    struct _ape_dns *dns = ape->dns;
+    ape_dns_state *state;
+
+    if (dns == NULL) {
+        return;
+    }
+
+    ape->dns = NULL;
+
+    AcquireSRWLockExclusive(&dns->lock);
+    dns->ape = NULL;
+    while ((state = dns->answered) != NULL) {
+        dns_unlink(state);
+        dns_query_free(state);
+    }
+    ReleaseSRWLockExclusive(&dns->lock);
+
+    /* The queries without an answer end by themselves, and free the rest */
+    dns_unref(dns);
+}
+
+static int dns_start(ape_dns_state *state, const char *host)
+{
+    struct _ape_dns *dns = state->ape->dns;
+    struct dns_win_query *query;
+    ADDRINFOEXW hints;
+    wchar_t name[256];
+    int err;
+
+    if (dns == NULL
+        || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, host, -1, name,
+                               256)
+               == 0) {
+        return WSAHOST_NOT_FOUND;
+    }
+
+    if ((query = calloc(1, sizeof(*query))) == NULL) {
+        return WSA_NOT_ENOUGH_MEMORY;
+    }
+
+    query->dns   = dns;
+    query->state = state;
+    state->query = query;
+
+    /* The sockets only handle IPv4 */
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    AcquireSRWLockExclusive(&dns->lock);
+    dns_link(&dns->pending, state);
+    dns->refs++;
+    ReleaseSRWLockExclusive(&dns->lock);
+
+    /* From here the answer may come, but only this thread frees the query */
+    err = GetAddrInfoExW(name, NULL, NS_ALL, NULL, &hints, &query->result, NULL,
+                         &query->overlapped, dns_answer, &query->cancel);
+
+    if (err == WSA_IO_PENDING) {
+        return APE_DNS_SUCCESS;
+    }
+
+    /* Answered at once : dns_answer() isn't called. Told by the loop, as the others */
+    dns_answer((DWORD)err, 0, &query->overlapped);
+
+    return APE_DNS_SUCCESS;
+}
+
+void ape_dns_invalidate(ape_dns_state *state)
+{
+    if (state != NULL) {
+        state->invalidate = 1;
+    }
+}
+
 #else
 
 /*
@@ -330,7 +576,7 @@ static void ares_socket_cb(void *data, ares_socket_t s, int read, int write)
         if (cur->s.fd == s) {
             /* Modify or delete the object (+ return) */
             if (!listenfor) {
-                events_del(s, ape);
+                events_del(&cur->s, ape);
                 cur->s.fd = 0;
                 ape->dns->sockets.used--;
             } else {
@@ -532,7 +778,7 @@ void ape_dns_destroy(ape_global *ape)
 
     for (i = 0; i < dns->sockets.size; i++) {
         if (dns->sockets.list[i].s.fd) {
-            events_del(dns->sockets.list[i].s.fd, ape);
+            events_del(&dns->sockets.list[i].s, ape);
         }
     }
 

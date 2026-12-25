@@ -412,3 +412,188 @@ TEST(Socket, RunSockets)
 
     APE_destroy(g_ape);
 }
+
+struct churn_test
+{
+    ape_socket *server;
+    int toConnect;
+    int accepted;
+    int closed;
+    int echoed;
+    std::string received;
+};
+
+static void churn_accept(ape_socket *server,
+                         ape_socket *client,
+                         ape_global *ape,
+                         void *arg)
+{
+    ((struct churn_test *)arg)->accepted++;
+}
+
+static void churn_server_read(ape_socket *client,
+                              const uint8_t *data,
+                              size_t len,
+                              ape_global *ape,
+                              void *arg)
+{
+    APE_socket_write(client, (void *)data, len, APE_DATA_COPY);
+}
+
+static void churn_connect(struct churn_test *t, ape_global *ape);
+
+static void churn_connected(ape_socket *s, ape_global *ape, void *arg)
+{
+    APE_socket_write(s, (void *)"ping", 4, APE_DATA_STATIC);
+}
+
+/* Closed in the callback of its own event */
+static void churn_client_read(ape_socket *s,
+                              const uint8_t *data,
+                              size_t len,
+                              ape_global *ape,
+                              void *arg)
+{
+    struct churn_test *t = (struct churn_test *)arg;
+
+    t->received.append((const char *)data, len);
+    t->echoed++;
+    APE_socket_shutdown_now(s);
+}
+
+static void churn_client_closed(ape_socket *s, ape_global *ape, void *arg)
+{
+    struct churn_test *t = (struct churn_test *)arg;
+
+    t->closed++;
+
+    if (t->toConnect > 0) {
+        churn_connect(t, ape);
+    } else if (t->closed == t->accepted) {
+        APE_loop_stop();
+    }
+}
+
+static void churn_connect(struct churn_test *t, ape_global *ape)
+{
+    ape_socket *client = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
+
+    t->toConnect--;
+    client->callbacks.on_connected  = churn_connected;
+    client->callbacks.on_read       = churn_client_read;
+    client->callbacks.on_disconnect = churn_client_closed;
+    client->callbacks.arg           = t;
+    ASSERT_NE(APE_socket_connect(client, 47343, "127.0.0.1", 0), -1);
+}
+
+/*
+    Connections that come and go, several at once : the descriptors (and what the
+    events are told with) are used again while events of the ones before are pending
+*/
+TEST(Socket, ConnectionsThatComeAndGo)
+{
+    const int count  = 400;
+    ape_global *ape  = APE_init();
+    struct churn_test t;
+
+    t.toConnect = count;
+    t.accepted = t.closed = t.echoed = 0;
+
+    t.server                       = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
+    t.server->callbacks.on_connect = churn_accept;
+    t.server->callbacks.on_read    = churn_server_read;
+    t.server->callbacks.arg        = &t;
+    ASSERT_NE(APE_socket_listen(t.server, 47343, "127.0.0.1", 0, 0), -1);
+
+    for (int i = 0; i < 20; i++) {
+        churn_connect(&t, ape);
+    }
+
+    APE_timer_create(ape, 10000, cork_stop, NULL);
+    ape_running = 1;
+    APE_loop_run(ape);
+
+    EXPECT_EQ(t.accepted, count);
+    EXPECT_EQ(t.echoed, count);
+    EXPECT_EQ(t.closed, count);
+    EXPECT_EQ(t.received.size(), 4u * count);
+
+    APE_destroy(ape);
+}
+
+static void refused_connected(ape_socket *s, ape_global *ape, void *arg)
+{
+    *(int *)arg = 1;
+}
+
+static void refused_closed(ape_socket *s, ape_global *ape, void *arg)
+{
+    *(int *)arg = 2;
+    APE_loop_stop();
+}
+
+// A server that isn't there : told, and never as a connection
+TEST(Socket, RefusedConnection)
+{
+    ape_global *ape = APE_init();
+    int state       = 0;
+
+    ape_socket *client              = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
+    client->callbacks.on_connected  = refused_connected;
+    client->callbacks.on_disconnect = refused_closed;
+    client->callbacks.arg           = &state;
+    ASSERT_NE(APE_socket_connect(client, 47344, "127.0.0.1", 0), -1);
+
+    APE_timer_create(ape, 5000, cork_stop, NULL);
+    ape_running = 1;
+    APE_loop_run(ape);
+
+    EXPECT_EQ(state, 2);
+
+    APE_destroy(ape);
+}
+
+static void early_read(ape_socket *client,
+                       const uint8_t *data,
+                       size_t len,
+                       ape_global *ape,
+                       void *arg)
+{
+    ((std::string *)arg)->append((const char *)data, len);
+    APE_loop_stop();
+}
+
+// What a client sent before it was accepted is read : no event says it came after
+TEST(Socket, DataBeforeAccept)
+{
+    ape_global *ape = APE_init();
+    std::string received;
+
+    ape_socket *server        = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
+    server->callbacks.on_read = early_read;
+    server->callbacks.arg     = &received;
+    ASSERT_NE(APE_socket_listen(server, 47345, "127.0.0.1", 0, 0), -1);
+
+    // The loop doesn't run : the system accepts the connection and keeps the data
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_port        = htons(47345);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    auto fd              = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_EQ(connect(fd, (struct sockaddr *)&addr, sizeof(addr)), 0);
+    ASSERT_EQ(send(fd, "early", 5, 0), 5);
+
+    APE_timer_create(ape, 3000, cork_stop, NULL);
+    ape_running = 1;
+    APE_loop_run(ape);
+
+    EXPECT_EQ(received, "early");
+
+#ifdef _WIN32
+    closesocket(fd);
+#else
+    close(fd);
+#endif
+    APE_destroy(ape);
+}

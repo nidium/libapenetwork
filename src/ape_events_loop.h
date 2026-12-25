@@ -9,6 +9,8 @@
 
 #include "ape_common.h"
 
+struct _ape_socket;
+
 #ifdef __cplusplus
 extern "C" {
 #endif

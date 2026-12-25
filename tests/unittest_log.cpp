@@ -4,6 +4,8 @@
    that can be found in the LICENSE file.
 */
 
+#include <filesystem>
+#include <string>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -31,7 +33,8 @@ static void loglog(void *ctx, void *cb_args, ape_log_lvl_t lvl, const char * tag
 
 static void *loginit(void *ctx)
 {
-    const char * tmp_file = "/tmp/test_ape_logging.log";
+    std::string path      = (std::filesystem::temp_directory_path() / "test_ape_logging.log").string();
+    const char * tmp_file = path.c_str();
 
     FILE *file_h = fopen(tmp_file, "wb");
 

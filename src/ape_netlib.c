@@ -47,8 +47,8 @@ ape_global *APE_init()
 #ifdef USE_KQUEUE_HANDLER
     fdev->handler = EVENT_KQUEUE;
 #endif
-#ifdef USE_WEPOLL_HANDLER
-    fdev->handler = EVENT_WEPOLL;
+#ifdef USE_IOCP_HANDLER
+    fdev->handler = EVENT_IOCP;
 #endif
 
     ape->is_running = 1;

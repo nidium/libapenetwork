@@ -9,6 +9,7 @@
 #include "ape_socket.h"
 #include "ape_timers_next.h"
 #include "ape_events_loop.h"
+#include "ape_dns.h"
 
 #ifndef _WIN32
 #include <sys/time.h>
@@ -321,6 +322,9 @@ int64_t APE_loop_step(ape_global *ape, int64_t nexttimeout)
         while it runs gives another call.
     */
     if (__atomic_exchange_n(&ape->wakeup.pending, 0, __ATOMIC_SEQ_CST)) {
+#ifdef _WIN32
+        ape_dns_answers(ape);
+#endif
         for (i = 0; i < APE_WAKEUP_CALLBACKS_MAX; i++) {
             /* A callback can remove itself, or another one */
             if (ape->wakeup.callbacks[i].callback) {

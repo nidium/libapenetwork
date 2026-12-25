@@ -68,16 +68,6 @@ static __inline int setnonblocking(int fd)
 #define writev(fd, iov, iovcnt) ape_writev((fd), (iov), (iovcnt))
 #endif
 
-/*
-    A write would block : the socket waits until it is writable. The handler of
-    Windows (wepoll) is told, see events_want_write().
-*/
-static __inline void ape_socket_would_block(ape_socket *socket)
-{
-    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
-    events_want_write(&socket->s, socket->ape);
-}
-
 int _nco = 0, _ndec = 0;
 
 static ape_socket_jobs_t *ape_socket_job_get_slot(ape_socket *socket, int type);
@@ -180,6 +170,7 @@ ape_socket *APE_socket_new(uint8_t pt, int from, ape_global *ape)
     ret->ape = ape;
 
     ret->s.fd   = sock;
+    ret->s.slot = -1;
     ret->s.type = APE_EVENT_SOCKET;
 
     ret->states.flags = 0;
@@ -617,9 +608,9 @@ static int ape_socket_close(ape_socket *socket)
 
     /* A socket whose listen failed has no descriptor, and was never added */
     if (APE_SOCKET_FD(socket) != -1) {
-        sclose(APE_SOCKET_FD(socket));
+        events_del(&socket->s, ape);
 
-        events_del(APE_SOCKET_FD(socket), ape);
+        sclose(APE_SOCKET_FD(socket));
     }
 
     return 1;
@@ -820,7 +811,7 @@ int APE_sendfile(ape_socket *socket, const char *file)
     if ((socket->states.flags & APE_SOCKET_WOULD_BLOCK)
         || (socket->jobs.head->flags & APE_SOCKET_JOB_ACTIVE)) {
 
-        ape_socket_would_block(socket);
+        socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
         job              = ape_socket_job_get_slot(socket, APE_SOCKET_JOB_SENDFILE);
         job->pool.ptr.fd = fd;
         /* From its start, whatever the slot was used for (BSD gives the offset) */
@@ -840,7 +831,7 @@ int APE_sendfile(ape_socket *socket, const char *file)
     } while (nwrite > 0);
 #endif
     if (nwrite == -1 && errno == EAGAIN) {
-        ape_socket_would_block(socket);
+        socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
         job              = ape_socket_job_get_slot(socket, APE_SOCKET_JOB_SENDFILE);
         job->pool.ptr.fd = fd;
         /* BSD/OSX require offset */
@@ -1005,7 +996,7 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
                         TODO: check SSL_MODE_ENABLE_PARTIAL_WRITE for
                         more granulated buffer.
                     */
-                    ape_socket_would_block(socket);
+                    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
 
                     ape_socket_queue_data(socket, data, len, 0, data_type);
                     return len;
@@ -1082,7 +1073,7 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
 
             if ((n = swrite(socket->s.fd, data + t_bytes, r_bytes)) < 0) {
                 if (SOCKERRNO == EAGAIN && r_bytes != 0) {
-                    ape_socket_would_block(socket);
+                    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
                     ape_socket_queue_data(socket, data, len, t_bytes,
                                           data_type);
                     return r_bytes;
@@ -1194,7 +1185,7 @@ int ape_socket_do_jobs(ape_socket *socket)
                                 case SSL_ERROR_WANT_WRITE:
                                 case SSL_ERROR_WANT_READ:
                                     socket->SSL.need_write = 1;
-                                    ape_socket_would_block(socket);
+                                    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
                                     return 0;
                                 default:
                                     APE_socket_shutdown_now(socket);
@@ -1225,7 +1216,7 @@ int ape_socket_do_jobs(ape_socket *socket)
                 rewrite:
                     if ((n = writev(socket->s.fd, chunks, i)) == -1) {
                         if (errno == EAGAIN) {
-                            ape_socket_would_block(socket);
+                            socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
                             return 0;
                         } else if (errno == EINTR) {
                             goto rewrite;
@@ -1286,7 +1277,7 @@ int ape_socket_do_jobs(ape_socket *socket)
 #endif
                 /* Job not finished */
                 if (nwrite == -1 && errno == EAGAIN) {
-                    ape_socket_would_block(socket);
+                    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
                     return 0;
                 }
 /* Job finished */
@@ -1428,8 +1419,13 @@ int ape_socket_accept(ape_socket *socket)
                     &sin_size);
 
         if (fd == -1) {
-            if (SOCKERRNO == EINTR) continue;
-            /* TODO : case ECONNABORTED */
+            int err = SOCKERRNO;
+
+            /* A client that left before it was accepted : the others wait
+               behind it, and nothing would tell them again */
+            if (err == EINTR || err == ECONNABORTED || err == ECONNRESET) {
+                continue;
+            }
             break;
         }
 

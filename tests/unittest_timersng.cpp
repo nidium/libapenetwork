@@ -396,8 +396,10 @@ static int interval_cb(void *param)
 
     st->times.push_back(test_now_ns() - st->start);
 
-    // Some work : the next call must not be delayed by it
-    std::this_thread::sleep_for(std::chrono::microseconds(1500));
+    // Some work : the next call must not be delayed by it (not a sleep : the ones of
+    // Windows are rounded to 15.6ms)
+    for (uint64_t start = test_now_ns(); test_now_ns() - start < 1500000;) {
+    }
 
     if (st->times.size() == 20) {
         APE_loop_stop();
