@@ -1688,8 +1688,20 @@ int ape_socket_read(ape_socket *socket)
     int io_error = 0;
 
     if (APE_SOCKET_ISSECURE(socket) && socket->SSL.need_write) {
+        /*
+            What it waited for was to be read (the handshake), not to be
+            writable : no event would say it is, where they are only told of
+            a change (Windows). Set again by the write that would block.
+        */
         socket->SSL.need_write = 0;
-        ape_socket_do_jobs(socket);
+        socket->states.flags &= ~APE_SOCKET_WOULD_BLOCK;
+
+        if (socket->states.state == APE_SOCKET_ST_ONLINE
+            && ape_socket_do_jobs(socket) == 1
+            && socket->callbacks.on_drain != NULL) {
+            socket->callbacks.on_drain(socket, socket->ape,
+                                       socket->callbacks.arg);
+        }
     }
 
     if (socket->states.state != APE_SOCKET_ST_ONLINE) {
