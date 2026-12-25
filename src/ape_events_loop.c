@@ -94,6 +94,16 @@ int APE_loop_fd(ape_global *ape)
 #endif
 }
 
+void *APE_loop_handle(ape_global *ape)
+{
+#ifdef USE_IOCP_HANDLER
+    return ape->events.port;
+#else
+    (void)ape;
+    return NULL;
+#endif
+}
+
 /*
     The events |bitev| (EVENT_READ, EVENT_WRITE) of |cursocket|, as the loop
     handles them : accept, read, the jobs waiting to be written, connected

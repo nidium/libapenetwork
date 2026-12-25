@@ -38,6 +38,13 @@ int64_t APE_loop_step(ape_global *ape, int64_t timeout_ns);
 int APE_loop_fd(ape_global *ape);
 
 /*
+    The same on Windows : a HANDLE (its completion port) that is signaled when
+    the loop has events to handle, for MsgWaitForMultipleObjectsEx(). NULL
+    elsewhere.
+*/
+void *APE_loop_handle(ape_global *ape);
+
+/*
     A nested loop limited to some sockets (a debugger paused in a callback of
     the loop talks with its client) : waits at most |timeout_ms| (-1 : no
     limit) for the events of |sockets| and handles them as APE_loop_run()
