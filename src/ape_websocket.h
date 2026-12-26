@@ -45,6 +45,8 @@ typedef struct _websocket_state {
     unsigned char *message;
     size_t message_len;
     int message_opcode;
+    /* Where the text received is in a character, see ape_ws_utf8() */
+    uint32_t utf8;
 
     void (*on_frame)(struct _websocket_state *, const unsigned char *, ssize_t,
                      int binary);

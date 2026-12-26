@@ -454,3 +454,91 @@ TEST(Websocket, CutAnywhere)
         }
     }
 }
+
+#ifndef _WIN32
+// What the server answers to |data|, given whole, then byte by byte
+static std::string ws_answer(const std::string &data)
+{
+    std::string whole, bytes;
+
+    {
+        ws_pair server(0);
+        server.receive(data);
+        whole = server.sent();
+    }
+    {
+        ws_pair server(0);
+        for (char c : data) {
+            server.receive(std::string(1, c));
+        }
+        bytes = server.sent();
+    }
+    EXPECT_EQ(whole, bytes);
+
+    return whole;
+}
+
+static std::string ws_closed(int code)
+{
+    return std::string("\x88\x02", 2) + (char)(code >> 8) + (char)(code & 0xFF);
+}
+
+static std::string ws_text(const std::string &text, char start = '\x81')
+{
+    return std::string(1, start) + (char)text.size() + text;
+}
+
+TEST(Websocket, RefusedFrames)
+{
+    // Reserved bits, opcodes that don't exist, control frames in parts
+    for (int start : { 0xC1, 0xA1, 0x91, 0x83, 0x87, 0x8B, 0x8F, 0x09, 0x0A, 0x08 }) {
+        EXPECT_EQ(ws_answer(std::string(1, (char)start) + '\x01' + 'x'), ws_closed(1002)) << start;
+    }
+    // Nothing to continue, and a message in another one
+    EXPECT_EQ(ws_answer(ws_text("x", '\x80')), ws_closed(1002));
+    EXPECT_EQ(ws_answer(ws_text("x", '\x01') + ws_text("y")), ws_closed(1002));
+    // A control frame too long
+    EXPECT_EQ(ws_answer(std::string("\x89\x7e\x00\x7e", 4)), ws_closed(1002));
+}
+
+TEST(Websocket, Utf8)
+{
+    // The limits of each length
+    for (const char *text : { "", "abcdefghijklmnop", "\x7f", "\xc2\x80", "\xdf\xbf", "\xe0\xa0\x80",
+                              "\xed\x9f\xbf", "\xee\x80\x80", "\xef\xbf\xbf", "\xf0\x90\x80\x80",
+                              "\xf4\x8f\xbf\xbf", "abcdefgh\xce\xba" }) {
+        EXPECT_EQ(ws_answer(ws_text(text)), "") << text;
+        // Cut in two messages, with a ping between them
+        for (size_t cut = 0; cut <= strlen(text); cut++) {
+            EXPECT_EQ(ws_answer(ws_text(std::string(text, cut), '\x01') + std::string("\x89\x00", 2)
+                                + ws_text(text + cut, '\x80')),
+                      std::string("\x8a\x00", 2));
+        }
+    }
+
+    // Too long for what they say, surrogates, after the last one, alone, not ended
+    for (const char *text : { "\x80", "\xc0\x80", "\xc1\xbf", "\xe0\x9f\xbf", "\xed\xa0\x80", "\xf0\x8f\xbf\xbf",
+                              "\xf4\x90\x80\x80", "\xf5\x80\x80\x80", "\xff", "\xce", "\xe2\x82", "\xf0\x9f\x98",
+                              "abcdefgh\xce", "\xce" "a" }) {
+        EXPECT_EQ(ws_answer(ws_text(text)), ws_closed(1007)) << text;
+        // Bytes are bytes
+        EXPECT_EQ(ws_answer(ws_text(text, '\x82')), "") << text;
+    }
+}
+
+TEST(Websocket, CloseCodes)
+{
+    auto close = [](int code, const std::string &reason) {
+        return ws_text(std::string() + (char)(code >> 8) + (char)(code & 0xFF) + reason, '\x88');
+    };
+
+    for (int code : { 1000, 1003, 1007, 1014, 3000, 4999 }) {
+        EXPECT_EQ(ws_answer(close(code, "why")), ws_closed(code)) << code;
+    }
+    for (int code : { 0, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000, 65535 }) {
+        EXPECT_EQ(ws_answer(close(code, "why")), ws_closed(1002)) << code;
+    }
+    EXPECT_EQ(ws_answer(ws_text("x", '\x88')), ws_closed(1002));
+    EXPECT_EQ(ws_answer(close(1000, "\xce")), ws_closed(1007));
+}
+#endif

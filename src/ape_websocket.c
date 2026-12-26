@@ -33,6 +33,13 @@ enum {
 /* The most a control frame can have (RFC 6455, 5.5) */
 #define WS_CTRL_MAX_PAYLOAD 125
 
+/* Why a connection is closed (RFC 6455, 7.4.1) */
+enum {
+    WS_CLOSE_PROTOCOL_ERROR = 1002,
+    WS_CLOSE_INVALID_DATA   = 1007, /* A text that isn't UTF-8 */
+    WS_CLOSE_TOO_BIG        = 1009
+};
+
 static void ape_ws_send_frame(websocket_state *state, int opcode,
                               const unsigned char *payload, size_t len);
 
@@ -46,6 +53,96 @@ static uint32_t ape_ws_random_mask(void)
     return ret;
 }
 
+/*
+    UTF-8 as it comes, cut anywhere : |*state| goes from one call to the next,
+    and is 0 when no character is waiting for its end. Returns 0 if it's
+    invalid (the forms that are too long and the surrogates are).
+
+    The state is what the next byte can be : how many are still to come, and
+    the range of the next one, which only the first byte of a character
+    narrows.
+*/
+#define WS_UTF8_STATE(left, low, high) ((left) << 16 | (low) << 8 | (high))
+
+static int ape_ws_utf8(uint32_t *state, const unsigned char *data, size_t len)
+{
+    uint32_t st = *state;
+    size_t i    = 0;
+
+    while (i < len) {
+        unsigned char c = data[i];
+
+        if (st != 0) {
+            if (c < ((st >> 8) & 0xFF) || c > (st & 0xFF)) {
+                return 0;
+            }
+            st = (st >> 16) > 1 ? WS_UTF8_STATE((st >> 16) - 1, 0x80, 0xBF) : 0;
+            i++;
+            continue;
+        }
+
+        if (c < 0x80) {
+            uint64_t word;
+
+            /* ASCII, most often */
+            while (len - i >= sizeof(word)) {
+                memcpy(&word, data + i, sizeof(word));
+                if (word & 0x8080808080808080ULL) {
+                    break;
+                }
+                i += sizeof(word);
+            }
+            while (i < len && data[i] < 0x80) {
+                i++;
+            }
+            continue;
+        }
+
+        if (c >= 0xC2 && c <= 0xDF) {
+            st = WS_UTF8_STATE(1, 0x80, 0xBF);
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            st = WS_UTF8_STATE(2, c == 0xE0 ? 0xA0 : 0x80, c == 0xED ? 0x9F : 0xBF);
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            st = WS_UTF8_STATE(3, c == 0xF0 ? 0x90 : 0x80, c == 0xF4 ? 0x8F : 0xBF);
+        } else {
+            return 0;
+        }
+        i++;
+    }
+
+    *state = st;
+
+    return 1;
+}
+
+/* What the payload of a close frame has wrong : a code to close with, or 0 */
+static int ape_ws_check_close(const unsigned char *payload, size_t len)
+{
+    uint32_t utf8 = 0;
+    int code;
+
+    if (len == 0) {
+        return 0;
+    }
+    if (len == 1) {
+        return WS_CLOSE_PROTOCOL_ERROR;
+    }
+
+    code = payload[0] << 8 | payload[1];
+
+    /* 1004, 1005, 1006 and 1015 are never sent, 3000 to 4999 are free */
+    if (!((code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014)
+          || (code >= 3000 && code <= 4999))) {
+        return WS_CLOSE_PROTOCOL_ERROR;
+    }
+
+    if (!ape_ws_utf8(&utf8, payload + 2, len - 2) || utf8 != 0) {
+        return WS_CLOSE_INVALID_DATA;
+    }
+
+    return 0;
+}
+
 void ape_ws_init(websocket_state *state, int isclient)
 {
     state->socket     = NULL;
@@ -56,6 +153,7 @@ void ape_ws_init(websocket_state *state, int isclient)
     state->message        = NULL;
     state->message_len    = 0;
     state->message_opcode = 0;
+    state->utf8           = 0;
     state->key.pos    = 0;
     state->close_sent = 0;
     state->is_client  = isclient;
@@ -273,9 +371,11 @@ static void ape_ws_reset_frame_state(websocket_state *websocket)
     The frame can't be accepted : close the connection and ignore what
     the other end still sends.
 */
-static int ape_ws_refuse_frame(websocket_state *websocket)
+static int ape_ws_refuse_frame(websocket_state *websocket, int code)
 {
-    ape_ws_close(websocket);
+    const unsigned char payload[2] = { code >> 8, code & 0xFF };
+
+    ape_ws_close_with(websocket, payload, sizeof(payload));
 
     ape_ws_release(websocket);
 
@@ -338,25 +438,68 @@ static void ape_ws_deliver_message(websocket_state *websocket)
 static int ape_ws_process_end_message(websocket_state *websocket);
 
 /*
+    The first byte of a frame : no extension gives a meaning to its reserved
+    bits, and what a frame can be depends on the message that is open.
+*/
+static int ape_ws_check_start(websocket_state *websocket)
+{
+    unsigned char start = websocket->frame_payload.start;
+    int fin             = start & 0x80;
+
+    if (start & 0x70) {
+        return 0;
+    }
+
+    switch (start & 0x0F) {
+        case WS_CTRL_FRAME_CLOSE:
+        case WS_CTRL_FRAME_PING:
+        case WS_CTRL_FRAME_PONG:
+            /* Never in several frames */
+            return fin != 0;
+        case WS_FRAME_TEXT:
+        case WS_FRAME_BINARY:
+            /*
+                The message before didn't end : only control frames come
+                between the frames of a message
+            */
+            return websocket->message_opcode == 0;
+        case WS_FRAME_CONTINUATION:
+            return websocket->message_opcode != 0;
+        default:
+            return 0;
+    }
+}
+
+/* The frame is a text, or goes on with one */
+static int ape_ws_is_text(websocket_state *websocket)
+{
+    int opcode = websocket->frame_payload.start & 0x0F;
+
+    return opcode == WS_FRAME_TEXT
+           || (opcode == WS_FRAME_CONTINUATION
+               && websocket->message_opcode == WS_FRAME_TEXT);
+}
+
+/*
     The length of the payload is known : check it and go to the next step.
     Returns 0 if nothing more must be processed.
 */
 static int ape_ws_length_done(websocket_state *websocket)
 {
     if (websocket->frame_payload.extended_length > APE_WS_MAX_PAYLOAD_SIZE) {
-        return ape_ws_refuse_frame(websocket);
+        return ape_ws_refuse_frame(websocket, WS_CLOSE_TOO_BIG);
     }
 
     if ((websocket->frame_payload.start & 0x08)
         && websocket->frame_payload.extended_length > WS_CTRL_MAX_PAYLOAD) {
-        return ape_ws_refuse_frame(websocket);
+        return ape_ws_refuse_frame(websocket, WS_CLOSE_PROTOCOL_ERROR);
     }
 
     /* A message in several frames has the limit of one in a frame */
     if ((websocket->frame_payload.start & 0x0F) == WS_FRAME_CONTINUATION
         && websocket->frame_payload.extended_length
                > APE_WS_MAX_PAYLOAD_SIZE - websocket->message_len) {
-        return ape_ws_refuse_frame(websocket);
+        return ape_ws_refuse_frame(websocket, WS_CLOSE_TOO_BIG);
     }
 
     websocket->step = websocket->mask ? WS_STEP_KEY : WS_STEP_DATA;
@@ -377,9 +520,19 @@ static int ape_ws_process_end_message(websocket_state *websocket)
 {
     unsigned char opcode = websocket->frame_payload.start & 0x0F;
     int fin              = websocket->frame_payload.start & 0x80;
+    int wrong;
+
+    /* A text that ends in the middle of a character */
+    if (fin && ape_ws_is_text(websocket) && websocket->utf8 != 0) {
+        return ape_ws_refuse_frame(websocket, WS_CLOSE_INVALID_DATA);
+    }
 
     switch (opcode) {
         case WS_CTRL_FRAME_CLOSE:
+            wrong = ape_ws_check_close(websocket->data, websocket->data_inkey);
+            if (wrong) {
+                return ape_ws_refuse_frame(websocket, wrong);
+            }
             if (websocket->close_sent) {
                 /*
                     The answer to ours : both ends are done. A server lets
@@ -407,14 +560,6 @@ static int ape_ws_process_end_message(websocket_state *websocket)
             break;
         case WS_FRAME_TEXT:
         case WS_FRAME_BINARY:
-            if (websocket->message_opcode) {
-                /*
-                    The message before didn't end : only control frames
-                    come between the frames of a message
-                */
-                return ape_ws_refuse_frame(websocket);
-            }
-
             if (fin) {
                 websocket->on_frame(websocket,
                                     websocket->data ? websocket->data
@@ -435,10 +580,9 @@ static int ape_ws_process_end_message(websocket_state *websocket)
             }
             break;
         case WS_FRAME_CONTINUATION:
-            if (!websocket->message_opcode
-                || !ape_ws_append_to_message(websocket)) {
-                /* Nothing to continue, or more than a message can have */
-                return ape_ws_refuse_frame(websocket);
+            if (!ape_ws_append_to_message(websocket)) {
+                /* More than a message can have */
+                return ape_ws_refuse_frame(websocket, WS_CLOSE_TOO_BIG);
             }
 
             if (fin) {
@@ -446,7 +590,7 @@ static int ape_ws_process_end_message(websocket_state *websocket)
             }
             break;
         default:
-            APE_ERROR("libapenetwork", "[Websocket] Got an unknown frame with opcode %.2x\n", opcode);
+            /* Not reached, see ape_ws_check_start() */
             break;
     }
 
@@ -486,6 +630,15 @@ void ape_ws_process_frame(websocket_state *websocket, const char *buf,
             case WS_STEP_START:
                 /* Contain fragmentation infos & opcode (+ reserved bits) */
                 websocket->frame_payload.start = *pData;
+
+                if (!ape_ws_check_start(websocket)) {
+                    (void)ape_ws_refuse_frame(websocket, WS_CLOSE_PROTOCOL_ERROR);
+                    return;
+                }
+                if (websocket->message_opcode == 0) {
+                    websocket->utf8 = 0;
+                }
+
                 websocket->step                = WS_STEP_LENGTH;
                 websocket->data_inkey          = 0;
 
@@ -540,7 +693,7 @@ void ape_ws_process_frame(websocket_state *websocket, const char *buf,
                     /* The 4 upper bytes of the length must be 0 */
                     if ((websocket->frame_payload.extended_length
                          & 0xFFFFFFFFULL) != 0) {
-                        (void)ape_ws_refuse_frame(websocket);
+                        (void)ape_ws_refuse_frame(websocket, WS_CLOSE_TOO_BIG);
                         return;
                     }
 
@@ -573,7 +726,7 @@ void ape_ws_process_frame(websocket_state *websocket, const char *buf,
                     grown = (unsigned char *)realloc(websocket->data, size);
 
                     if (grown == NULL) {
-                        (void)ape_ws_refuse_frame(websocket);
+                        (void)ape_ws_refuse_frame(websocket, WS_CLOSE_TOO_BIG);
                         return;
                     }
 
@@ -596,6 +749,12 @@ void ape_ws_process_frame(websocket_state *websocket, const char *buf,
                     }
                 } else {
                     memcpy(out, pData, run);
+                }
+
+                if (ape_ws_is_text(websocket)
+                    && !ape_ws_utf8(&websocket->utf8, out, run)) {
+                    (void)ape_ws_refuse_frame(websocket, WS_CLOSE_INVALID_DATA);
+                    return;
                 }
 
                 websocket->data_inkey += run;
