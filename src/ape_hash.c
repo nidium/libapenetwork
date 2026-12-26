@@ -26,7 +26,8 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 
-#define HACH_TABLE_MAX 8209
+/* Buckets : it never grows, what holds more than a few hundreds asks for more */
+#define HASH_TABLE_DEFAULT_SIZE 256
 
 extern unsigned long _ape_seed;
 
@@ -43,9 +44,7 @@ ape_htable_t *hashtbl_init_with_size(ape_hash_type type, int table_size)
 
     htbl = malloc(sizeof(*htbl));
 
-    htbl_item = (ape_htable_item_t **)malloc(sizeof(*htbl_item) * (table_size));
-
-    memset(htbl_item, 0, sizeof(*htbl_item) * (table_size));
+    htbl_item = (ape_htable_item_t **)calloc(table_size, sizeof(*htbl_item));
 
     htbl->size    = table_size;
     htbl->first   = NULL;
@@ -58,7 +57,7 @@ ape_htable_t *hashtbl_init_with_size(ape_hash_type type, int table_size)
 
 ape_htable_t *hashtbl_init(ape_hash_type type)
 {
-    return hashtbl_init_with_size(type, HACH_TABLE_MAX);
+    return hashtbl_init_with_size(type, HASH_TABLE_DEFAULT_SIZE);
 }
 
 void hashtbl_set_cleaner(ape_htable_t *htbl, ape_hash_clean_callback cleaner)
@@ -205,55 +204,6 @@ void *hashtbl_seek64(ape_htable_t *htbl, uint64_t key)
     return NULL;
 }
 
-void hashtbl_append_val32(ape_htable_t *htbl, const char *key, int key_len,
-                          uint32_t val)
-{
-    unsigned int key_hash;
-    ape_htable_item_t *hTmp, *hDbl;
-
-    if (key == NULL) {
-        return;
-    }
-
-    key_hash = ape_hash_str(key, key_len, htbl->size);
-
-    hTmp = (ape_htable_item_t *)malloc(sizeof(*hTmp));
-
-    hTmp->next  = NULL;
-    hTmp->lnext = htbl->first;
-    hTmp->lprev = NULL;
-
-    hTmp->key.str = malloc(sizeof(char) * (key_len + 1));
-
-    hTmp->content.scalar = val;
-
-    memcpy(hTmp->key.str, key, key_len + 1);
-
-    if (htbl->table[key_hash] != NULL) {
-        hDbl = htbl->table[key_hash];
-
-        while (hDbl != NULL) {
-            if (strcmp(hDbl->key.str, key) == 0) {
-                free(hTmp->key.str);
-                free(hTmp);
-                hDbl->content.scalar = val;
-                return;
-            } else {
-                hDbl = hDbl->next;
-            }
-        }
-        hTmp->next = htbl->table[key_hash];
-    }
-
-    if (htbl->first != NULL) {
-        htbl->first->lprev = hTmp;
-    }
-
-    htbl->first = hTmp;
-
-    htbl->table[key_hash] = hTmp;
-}
-
 void hashtbl_append(ape_htable_t *htbl, const char *key, int key_len,
                     void *structaddr)
 {
@@ -372,29 +322,6 @@ void *hashtbl_seek(ape_htable_t *htbl, const char *key, int key_len)
     }
 
     return NULL;
-}
-
-uint32_t hashtbl_seek_val32(ape_htable_t *htbl, const char *key, int key_len)
-{
-    unsigned int key_hash;
-    ape_htable_item_t *hTmp;
-
-    if (key == NULL) {
-        return 0;
-    }
-
-    key_hash = ape_hash_str(key, key_len, htbl->size);
-
-    hTmp = htbl->table[key_hash];
-
-    while (hTmp != NULL) {
-        if (strcmp(hTmp->key.str, key) == 0) {
-            return hTmp->content.scalar;
-        }
-        hTmp = hTmp->next;
-    }
-
-    return 0;
 }
 
 //-----------------------------------------------------------------------------

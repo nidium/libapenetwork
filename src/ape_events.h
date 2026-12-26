@@ -22,7 +22,6 @@
 #define EVENT_READ 0x01
 #define EVENT_WRITE 0x02
 #define EVENT_LEVEL 0x04
-#define EVENT_CANCEL 0x08
 
 #define _APE_FD_DELEGATE_TPL                                                   \
     ape_event_descriptor s;                                                    \
@@ -33,8 +32,6 @@ typedef enum {
     EVENT_UNKNOWN,
     EVENT_EPOLL,   /* Linux */
     EVENT_KQUEUE,  /* BSD */
-    EVENT_DEVPOLL, /* Solaris */
-    EVENT_POLL,    /* POSIX */
     EVENT_IOCP     /* Windows */
 } fdevent_handler_t;
 
@@ -62,7 +59,6 @@ struct _fdevent {
     /* The timeout is in nanoseconds */
     int (*poll)(struct _fdevent *ev, int64_t timeout_ns);
     int (*revent)(struct _fdevent *ev, int idx);
-    int (*reload)(struct _fdevent *ev);
     void (*setsize)(struct _fdevent *ev, int size);
     ape_event_descriptor *(*get_current_evd)(struct _fdevent *, int idx);
     /*
@@ -101,9 +97,6 @@ struct _fdevent {
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-#define APE_EVENT_DECRIPTOR_SET_FD(evd, fd)                                    \
-    ((ape_event_descriptor *)evd)->fd = fd
 
 int events_init(ape_global *ape);
 int events_add(ape_event_descriptor *evd, int bitadd, ape_global *ape);

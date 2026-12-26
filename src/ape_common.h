@@ -29,15 +29,10 @@
 
 #define APE_WAKEUP_CALLBACKS_MAX 8
 
-#ifndef APE_TIMER_RESOLUTION
-#define APE_TIMER_RESOLUTION 8 /* ms */
-#endif
-
 #define ape_min(val1, val2) ((val1 > val2) ? (val2) : (val1))
 #define ape_max(val1, val2) ((val1 < val2) ? (val2) : (val1))
 
 #define CONST_STR_LEN(x) x, x ? sizeof(x) - 1 : 0
-#define CONST_STR_LEN2(x) x ? sizeof(x) - 1 : 0, x
 
 #define _APE_ABS_MASK(val) (val >> (sizeof(int) * 8 - 1))
 #define APE_ABS(val) (val + _APE_ABS_MASK(val)) ^ _APE_ABS_MASK(val)
@@ -63,9 +58,6 @@ struct _ape_global {
     ape_timers timersng;
     int is_running;
 
-    uint32_t failed_write_count;
-    uint64_t total_memory_buffered;
-
     int (*kill_handler)(int code, struct _ape_global *ape);
 
     /* See APE_loop_wakeup() */
@@ -88,8 +80,6 @@ struct _ape_global {
         void (*end)(struct _ape_global *ape, void *arg);
         void *arg;
     } turn;
-
-    int urandom_fd;
 };
 
 #endif

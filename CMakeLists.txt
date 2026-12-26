@@ -7,7 +7,7 @@
 #   cmake -G Ninja -B build [-DAPENETWORK_UNIT_TESTS=ON]
 #   cmake --build build
 #
-# The including project can give c-ares (Linux), OpenSSL, zlib and LZ4 in a target named
+# The including project can give c-ares (Linux) and OpenSSL in a target named
 # "apenetwork-deps" (and gtest in GTest::gtest_main). The ones of the system are used
 # otherwise.
 #
@@ -20,21 +20,17 @@ option(APENETWORK_UNIT_TESTS "Build the unit tests (gtest)" OFF)
 
 if(NOT TARGET apenetwork-deps)
     find_package(OpenSSL 3.0 REQUIRED)
-    find_package(ZLIB REQUIRED)
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
     add_library(apenetwork-deps INTERFACE)
-    target_link_libraries(apenetwork-deps INTERFACE
-        PkgConfig::LZ4 OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
+    target_link_libraries(apenetwork-deps INTERFACE OpenSSL::SSL OpenSSL::Crypto)
     # Apple's systems and Windows resolve names with their own resolver (ape_dns.c)
     if(NOT APPLE AND NOT WIN32)
+        find_package(PkgConfig REQUIRED)
         pkg_check_modules(CARES REQUIRED IMPORTED_TARGET libcares)
         target_link_libraries(apenetwork-deps INTERFACE PkgConfig::CARES)
     endif()
 endif()
 
 add_library(apenetwork STATIC
-    src/ape_array.c
     src/ape_buffer.c
     src/ape_dns.c
     src/ape_event_epoll.c
@@ -55,12 +51,10 @@ target_include_directories(apenetwork PUBLIC src)
 target_compile_definitions(apenetwork PUBLIC
     # Only the current API of OpenSSL
     OPENSSL_NO_DEPRECATED
-    CARES_STATICLIB
-    FD_SETSIZE=2048
     _GNU_SOURCE)
 target_link_libraries(apenetwork PUBLIC apenetwork-deps)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_libraries(apenetwork PUBLIC -lm -lrt -lpthread)
+    target_link_libraries(apenetwork PUBLIC -lm -lpthread)
 endif()
 if(APPLE)
     # The certificates of servers are checked by the system (ape_ssl.c : SecTrust)
@@ -82,7 +76,6 @@ if(APENETWORK_UNIT_TESTS)
         tests/unittest_common.cpp
         tests/unittest_buffer.cpp
         tests/unittest_pool.cpp
-        tests/unittest_array.cpp
         tests/unittest_hash.cpp
         tests/unittest_netlib.cpp
         tests/unittest_events.cpp

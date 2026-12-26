@@ -29,12 +29,6 @@
 #include <limits.h>
 #include <string.h>
 
-#define APE_LZ4_BLOCK_SIZE (1024 * 8)
-#define APE_LZ4_BLOCK_COMP_SIZE LZ4_COMPRESSBOUND(APE_LZ4_BLOCK_SIZE)
-#define APE_LZ4_BUFFER_SIZE (1024 * 16)
-
-#define APE_LZ4_DICT_BUFFER_SIZE (1024 * 64)
-
 static int ape_socket_free(void *arg);
 static int ape_shutdown(ape_socket *socket, int rw);
 static int ape_socket_destroy_async(ape_socket *socket);
@@ -76,8 +70,6 @@ static __inline int setnonblocking(int fd)
 #define writev(fd, iov, iovcnt) ape_writev((fd), (iov), (iovcnt))
 #endif
 
-int _nco = 0, _ndec = 0;
-
 static ape_socket_jobs_t *ape_socket_job_get_slot(ape_socket *socket, int type);
 static ape_pool_list_t *ape_socket_new_packet_queue(size_t n);
 static int ape_socket_queue_data(ape_socket *socket, unsigned char *data,
@@ -100,44 +92,6 @@ ape_socket_release_data(unsigned char *data,
         case APE_DATA_OWN:
         default:
             break;
-    }
-}
-
-void APE_socket_enable_lz4(ape_socket *socket, int rxtx)
-{
-    if ((rxtx & APE_LZ4_COMPRESS_TX) && !socket->lz4.tx.ctx) {
-        socket->lz4.tx.ctx         = LZ4_createStream();
-        socket->lz4.tx.cmp_buffer  = malloc(APE_LZ4_BUFFER_SIZE);
-        socket->lz4.tx.dict_buffer = malloc(APE_LZ4_DICT_BUFFER_SIZE);
-    }
-
-    if ((rxtx & APE_LZ4_COMPRESS_RX) && !socket->lz4.rx.ctx) {
-        socket->lz4.rx.ctx              = LZ4_createStreamDecode();
-        socket->lz4.rx.dict_buffer.data = malloc(APE_LZ4_DICT_BUFFER_SIZE);
-        socket->lz4.rx.dict_buffer.pos  = 0;
-
-        socket->lz4.rx.buffer.size = APE_LZ4_BLOCK_COMP_SIZE + sizeof(int);
-        socket->lz4.rx.buffer.data = malloc(socket->lz4.rx.buffer.size);
-        socket->lz4.rx.buffer.used = 0;
-
-        socket->lz4.rx.decompress_position = 0;
-        socket->lz4.rx.current_block_size  = 0;
-    }
-}
-
-static void ape_socket_free_lz4(ape_socket *socket)
-{
-
-    if (socket->lz4.tx.ctx) {
-        LZ4_freeStream(socket->lz4.tx.ctx);
-        free(socket->lz4.tx.cmp_buffer);
-        free(socket->lz4.tx.dict_buffer);
-    }
-
-    if (socket->lz4.rx.ctx) {
-        LZ4_freeStreamDecode(socket->lz4.rx.ctx);
-        free(socket->lz4.rx.dict_buffer.data);
-        free(socket->lz4.rx.buffer.data);
     }
 }
 
@@ -165,8 +119,6 @@ ape_socket *APE_socket_new(uint8_t pt, int from, ape_global *ape)
     int sock  = from,
         proto = (pt == APE_SOCKET_PT_UDP ? SOCK_DGRAM : SOCK_STREAM);
     ape_socket *ret;
-
-    _nco++;
 
     if (sock == 0) {
         sock = ape_socket_open(
@@ -216,11 +168,6 @@ ape_socket *APE_socket_new(uint8_t pt, int from, ape_global *ape)
     ape_init_job_list(&ret->jobs, 2);
 
     return ret;
-}
-
-void APE_socket_setBufferMaxSize(ape_socket *socket, size_t MB)
-{
-    socket->max_buffer_memory_mb = MB;
 }
 
 int APE_socket_setTimeout(ape_socket *socket, sockopt_t secs)
@@ -644,10 +591,8 @@ static int ape_socket_close(ape_socket *socket)
 static void ape_socket_packet_pool_cleaner(ape_pool_t *pool, void *ctx)
 {
     ape_socket_packet_t *packet = (ape_socket_packet_t *)pool;
-    ape_socket *socket          = (ape_socket *)ctx;
 
     if (packet->pool.ptr.data != NULL) {
-        socket->ape->total_memory_buffered -= packet->len - packet->offset;
         ape_socket_release_data(packet->pool.ptr.data, packet->data_type);
     }
 }
@@ -676,7 +621,6 @@ static void ape_socket_job_pool_cleaner(ape_pool_t *pool, void *ctx)
 static int ape_socket_free(void *arg)
 {
     ape_socket *socket = arg;
-    _ndec++;
 
     if (socket->SSL.issecure) {
         ape_ssl_destroy(socket->SSL.ssl);
@@ -686,8 +630,6 @@ static int ape_socket_free(void *arg)
     buffer_delete(&socket->data_in);
     ape_destroy_pool_with_cleaner(socket->jobs.head,
                                   ape_socket_job_pool_cleaner, socket);
-
-    ape_socket_free_lz4(socket);
 
     free(socket->cork.data);
 
@@ -797,11 +739,11 @@ int APE_sendfile(ape_socket *socket, const char *file)
     /* No sendfile() (Windows) : always sent as data */
     if (1) {
 #else
-    if (APE_SOCKET_ISSECURE(socket) || APE_SOCKET_IS_LZ4(socket, tx)) {
+    if (APE_SOCKET_ISSECURE(socket)) {
 #endif
         /*
             sendfile() writes on the descriptor : the file would be sent in
-            clear in the middle of the TLS (or compressed) stream. Send its
+            clear in the middle of the TLS stream. Send its
             content like any other data.
         */
         for (;;) {
@@ -867,37 +809,6 @@ int APE_sendfile(ape_socket *socket, const char *file)
     }
 
     return 1;
-}
-
-int APE_socket_writev(ape_socket *socket, const struct iovec *iov, int iovcnt)
-{
-    ssize_t wroteBytes;
-
-    if (!socket || socket->states.state != APE_SOCKET_ST_ONLINE
-        || iovcnt == 0) {
-        return -1;
-    }
-
-    if (APE_SOCKET_ISSECURE(socket)) {
-        /*TODO: SSL, NOT IMPLEMENTED */
-        return -1;
-    }
-
-    ape_socket_cork_flush(socket);
-
-    if ((socket->states.flags & APE_SOCKET_WOULD_BLOCK)
-        || (socket->jobs.head->flags & APE_SOCKET_JOB_ACTIVE)) {
-        return 1;
-    }
-    wroteBytes = writev(socket->s.fd, iov, iovcnt);
-    /* TODO: Verify if the write was finished */
-    if (wroteBytes == -1) {
-        APE_ERROR("libapenetwork", "[Socket] IO error (%d) : %s\n", APE_SOCKET_FD(socket), strerror(errno));
-        APE_socket_shutdown_now(socket);
-        return -1;
-    }
-
-    return 0;
 }
 
 /* Send what was written while the socket was corked */
@@ -1033,68 +944,6 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
         }
 
     } else {
-        if (APE_SOCKET_IS_LZ4(socket, tx)) {
-
-            int number_of_blocks
-                = len / APE_LZ4_BLOCK_SIZE + (len % APE_LZ4_BLOCK_SIZE ? 1 : 0);
-
-            /* Maximum size of a compressed buffer */
-            int block_size = APE_LZ4_BLOCK_COMP_SIZE;
-            /*
-                Add 4 bytes to save the original size of each block
-            */
-            int dst_len = (block_size + sizeof(int)) * number_of_blocks;
-            /*
-                Check if we can use our pre-allocated buffer
-            */
-            char *dst_cmp = (dst_len > APE_LZ4_BUFFER_SIZE)
-                                ? (char *)malloc(dst_len)
-                                : socket->lz4.tx.cmp_buffer;
-
-            int dst_pos = 0;
-            for (int cur_block = 0; cur_block < number_of_blocks; cur_block++) {
-
-                int cmp_len = LZ4_compress_fast_continue(
-                    socket->lz4.tx.ctx,
-                    /* src */ (char *)data + (cur_block * APE_LZ4_BLOCK_SIZE),
-                    /* dst */ dst_cmp + dst_pos + sizeof(int),
-                    /* src_size */ ape_min(
-                        APE_LZ4_BLOCK_SIZE,
-                        len - (APE_LZ4_BLOCK_SIZE * cur_block)),
-                    /* dst_size */ block_size, 1);
-
-                /* Copy the compressed size, right before the compressed data */
-                memcpy(dst_cmp + dst_pos, &cmp_len, sizeof(int));
-
-                dst_pos += cmp_len + sizeof(int);
-
-                if (cmp_len <= 0) {
-                    APE_ERROR("libapenetwork", "[Socket] LZ4 compression error %d\n", cmp_len);
-                    return -1;
-                }
-            }
-
-            /*
-                We can't keep track of our buffer.
-                Save it. (max 64KB)
-            */
-            LZ4_saveDict(socket->lz4.tx.ctx, socket->lz4.tx.dict_buffer,
-                             APE_LZ4_DICT_BUFFER_SIZE);
-
-            /*
-                Release the original data since we're using the compressed one,
-                and that the dict was saved to LZ4.
-            */
-            ape_socket_release_data(
-                data, (data_type == APE_DATA_COPY ? APE_DATA_OWN : data_type));
-
-            data = dst_cmp;
-            len = r_bytes = dst_pos;
-
-            data_type = (dst_cmp == socket->lz4.tx.cmp_buffer) ? APE_DATA_OWN
-                                                               : APE_DATA_COPY;
-        }
-
         while (t_bytes < len) {
 
             if ((n = swrite(socket->s.fd, data + t_bytes, r_bytes)) < 0) {
@@ -1118,9 +967,7 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
 
 
     ape_socket_release_data(
-        data, (data_type == APE_DATA_COPY && !APE_SOCKET_IS_LZ4(socket, tx)
-                   ? APE_DATA_OWN
-                   : data_type));
+        data, (data_type == APE_DATA_COPY ? APE_DATA_OWN : data_type));
 
     if (io_error) {
         APE_ERROR("libapenetwork", "[Socket] IO error (%d) : %s\n", APE_SOCKET_FD(socket), strerror(rerrno));
@@ -1221,7 +1068,6 @@ int ape_socket_do_jobs(ape_socket *socket)
                             }
                         }
                         /* What HTTPServer waits for before it asks for more */
-                        socket->ape->total_memory_buffered -= packet->len;
                         socket->current_buffer_memory_bytes -= packet->len;
 
                         ape_socket_release_data(packet->pool.ptr.data,
@@ -1258,7 +1104,6 @@ int ape_socket_do_jobs(ape_socket *socket)
                             return -1;
                         }
                     }
-                    socket->ape->total_memory_buffered -= n;
                     socket->current_buffer_memory_bytes -= n;
 
                     packet = (ape_socket_packet_t *)plist->head;
@@ -1389,17 +1234,6 @@ static int ape_socket_queue_data(ape_socket *socket, unsigned char *data,
     list->current = packets->pool.next;
 
     socket->current_buffer_memory_bytes += len - offset;
-    socket->ape->total_memory_buffered += len - offset;
-
-    /* Check whether we're exceeding the buffer max memory */
-    if (socket->max_buffer_memory_mb != 0
-        && socket->current_buffer_memory_bytes
-               > (socket->max_buffer_memory_mb * 1024ULL * 1024ULL)) {
-
-        APE_ERROR("libapenetwork", "[Socket] Maximum buffer size reached for socket %d\n",
-                socket->s.fd);
-        APE_socket_shutdown_now(socket);
-    }
 
     return 0;
 }
@@ -1480,7 +1314,6 @@ int ape_socket_accept(ape_socket *socket)
 
         /* clients inherits server callbacks */
         client->callbacks = socket->callbacks;
-        client->parent    = socket;
 
         client->states.state = APE_SOCKET_ST_ONLINE;
         client->states.type  = APE_SOCKET_TP_CLIENT;
@@ -1600,142 +1433,6 @@ static int ape_shutdown(ape_socket *socket, int rw)
     return 1;
 }
 
-static int ape_socket_read_lz4_stream(ape_socket *socket)
-{
-    const char *pData = (char *)socket->data_in.data;
-    ssize_t pLen      = socket->data_in.used;
-    char tmpBuf[APE_LZ4_BLOCK_SIZE];
-    int leftOver            = 0;
-    int to_copy_from_socket = 0;
-
-    /*
-        We have some leftover data in our data buffer
-    */
-    if (socket->lz4.rx.buffer.used) {
-        to_copy_from_socket
-            = ape_min(socket->data_in.used,
-                      socket->lz4.rx.buffer.size - socket->lz4.rx.buffer.used);
-
-        memcpy(socket->lz4.rx.buffer.data + socket->lz4.rx.buffer.used,
-               socket->data_in.data, to_copy_from_socket);
-
-        socket->lz4.rx.buffer.used += to_copy_from_socket;
-
-        pLen  = socket->lz4.rx.buffer.used;
-        pData = socket->lz4.rx.buffer.data;
-
-        /*
-            Amount of data remaining in our socket buffer
-        */
-        leftOver = socket->data_in.used - to_copy_from_socket;
-    }
-
-    while (pLen > 0) {
-
-        int buffer_pos = 0;
-
-        /* Read next block size */
-        if (socket->lz4.rx.decompress_position < sizeof(int)) {
-            buffer_pos = ape_min(
-                pLen, sizeof(int) - socket->lz4.rx.decompress_position);
-
-            memcpy(&socket->lz4.rx.current_block_size
-                       + socket->lz4.rx.decompress_position,
-                   pData, buffer_pos);
-
-            pData += buffer_pos;
-        }
-
-        socket->lz4.rx.decompress_position += pLen;
-
-        /* do we have enough data? */
-        if (pLen > buffer_pos
-            && socket->lz4.rx.current_block_size <= APE_LZ4_BLOCK_COMP_SIZE
-            && pLen - buffer_pos >= socket->lz4.rx.current_block_size) {
-
-            int rc = LZ4_decompress_safe_continue(
-                socket->lz4.rx.ctx,
-                /* src */ pData,
-                /* dst */ tmpBuf,
-                /* comp size */ socket->lz4.rx.current_block_size,
-                /* maxDecompressedSize */ APE_LZ4_BLOCK_SIZE);
-
-            if (rc <= 0) {
-                APE_ERROR("libapenetwork", "[Socket] LZ4 Decompression error %d\n", rc);
-                return -1;
-            }
-
-            if (socket->lz4.rx.dict_buffer.pos + rc
-                > APE_LZ4_DICT_BUFFER_SIZE) {
-                int availsize
-                    = APE_LZ4_DICT_BUFFER_SIZE - socket->lz4.rx.dict_buffer.pos;
-                int needsize = rc - availsize;
-
-                memmove(socket->lz4.rx.dict_buffer.data,
-                        socket->lz4.rx.dict_buffer.data + needsize,
-                        socket->lz4.rx.dict_buffer.pos - needsize);
-
-                memcpy((socket->lz4.rx.dict_buffer.data
-                        + socket->lz4.rx.dict_buffer.pos)
-                           - needsize,
-                       tmpBuf, rc);
-
-                socket->lz4.rx.dict_buffer.pos = APE_LZ4_DICT_BUFFER_SIZE;
-            } else {
-                memcpy(socket->lz4.rx.dict_buffer.data
-                           + socket->lz4.rx.dict_buffer.pos,
-                       tmpBuf, rc);
-                socket->lz4.rx.dict_buffer.pos += rc;
-            }
-
-            LZ4_setStreamDecode(socket->lz4.rx.ctx,
-                                    socket->lz4.rx.dict_buffer.data,
-                                    socket->lz4.rx.dict_buffer.pos);
-
-            socket->callbacks.on_read(socket, (const unsigned char *)tmpBuf, rc,
-                                      socket->ape, socket->callbacks.arg);
-
-            pLen -= socket->lz4.rx.current_block_size + sizeof(int);
-            pData += socket->lz4.rx.current_block_size;
-
-            if (leftOver) {
-                /*
-                    Reset pData into out original socket data
-                    to avoid unecessary data copy
-                */
-                int consumed
-                    = socket->lz4.rx.current_block_size
-                      - (socket->lz4.rx.buffer.used - to_copy_from_socket);
-
-                pData    = (const char *)socket->data_in.data + consumed;
-                pLen     = socket->data_in.used - consumed;
-                leftOver = 0;
-            }
-
-            if (socket->lz4.rx.buffer.used) {
-                socket->lz4.rx.buffer.used = 0;
-            }
-
-            socket->lz4.rx.decompress_position = 0;
-            socket->lz4.rx.current_block_size  = 0;
-
-        } else if (socket->lz4.rx.current_block_size
-                   > APE_LZ4_BLOCK_COMP_SIZE) {
-            /* invalid block size received */
-            APE_ERROR("libapenetwork", "[Socket] io_error from block size (%d)\n",
-                    socket->lz4.rx.current_block_size);
-            return -1;
-        } else if (pLen - buffer_pos < socket->lz4.rx.current_block_size) {
-            memmove(socket->lz4.rx.buffer.data, pData, pLen);
-            socket->lz4.rx.buffer.used = pLen - buffer_pos;
-            break;
-        } /* else if not enough data */
-    }
-
-
-    return 0;
-}
-
 /* Consume socket buffer */
 int ape_socket_read(ape_socket *socket)
 {
@@ -1822,15 +1519,9 @@ int ape_socket_read(ape_socket *socket)
         if (socket->callbacks.on_read != NULL
             && socket->states.state != APE_SOCKET_ST_SHUTDOWN) {
 
-            if (APE_SOCKET_IS_LZ4(socket, rx)) {
-                if (ape_socket_read_lz4_stream(socket) != 0) {
-                    io_error = 1;
-                }
-            } else {
-                socket->callbacks.on_read(socket, socket->data_in.data,
-                                          socket->data_in.used, socket->ape,
-                                          socket->callbacks.arg);
-            }
+            socket->callbacks.on_read(socket, socket->data_in.data,
+                                      socket->data_in.used, socket->ape,
+                                      socket->callbacks.arg);
         }
 
         socket->data_in.used = 0;

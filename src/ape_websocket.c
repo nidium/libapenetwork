@@ -16,6 +16,7 @@
 #endif
 
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <openssl/sha.h>
 
 #define WS_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -35,16 +36,12 @@ enum {
 static void ape_ws_send_frame(websocket_state *state, int opcode,
                               const unsigned char *payload, size_t len);
 
-static uint32_t ape_random32(ape_global *ape)
+/* What a client masks a frame with */
+static uint32_t ape_ws_random_mask(void)
 {
-    uint32_t ret;
+    uint32_t ret = 0;
 
-#ifdef _WIN32
-    (void)ape;
-    ape_random_bytes(&ret, sizeof(uint32_t));
-#else
-    read(ape->urandom_fd, &ret, sizeof(uint32_t));
-#endif
+    RAND_bytes((unsigned char *)&ret, sizeof(ret));
 
     return ret;
 }
@@ -55,7 +52,6 @@ void ape_ws_init(websocket_state *state, int isclient)
     state->step       = WS_STEP_START;
     state->data       = NULL;
     state->data_size  = 0;
-    state->error      = 0;
 
     state->message        = NULL;
     state->message_len    = 0;
@@ -143,7 +139,7 @@ void ape_ws_write(websocket_state *state, unsigned char *data, size_t len,
             return;
         }
 
-        cipherKey = ape_random32(socket_client->ape);
+        cipherKey = ape_ws_random_mask();
         key       = (const uint8_t *)&cipherKey;
 
         for (size_t i = 0; i < len; i++) {
@@ -244,7 +240,7 @@ static void ape_ws_send_frame(websocket_state *state, int opcode,
     }
 
     if (state->is_client /* Masking */) {
-        uint32_t cipherKey = ape_random32(state->socket->ape);
+        uint32_t cipherKey = ape_ws_random_mask();
 
         frame[1] |= 0x80;
         memcpy(frame + pos, &cipherKey, sizeof(cipherKey));

@@ -135,25 +135,6 @@ static void event_kqueue_wakeup(struct _fdevent *ev)
     kevent(ev->kq_fd, &kev, 1, NULL, 0, NULL);
 }
 
-static int event_kqueue_reload(struct _fdevent *ev)
-{
-    int nfd;
-    if ((nfd = dup(ev->kq_fd)) != -1) {
-        close(nfd);
-        close(ev->kq_fd);
-    }
-
-    if ((ev->kq_fd = kqueue()) == -1) {
-        return 0;
-    }
-
-    if (ev->wakeup) {
-        event_kqueue_add_wakeup(ev);
-    }
-
-    return 1;
-}
-
 int event_kqueue_init(struct _fdevent *ev)
 {
     if ((ev->kq_fd = kqueue()) == -1) {
@@ -169,7 +150,6 @@ int event_kqueue_init(struct _fdevent *ev)
     ev->get_current_evd = event_kqueue_get_evd;
     ev->setsize         = event_kqueue_setsize;
     ev->revent          = event_kqueue_revent;
-    ev->reload          = event_kqueue_reload;
     ev->del             = NULL;
 
     if (event_kqueue_add_wakeup(ev) != -1) {

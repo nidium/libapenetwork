@@ -207,15 +207,6 @@ void ape_ssl_library_init()
     OPENSSL_init_ssl(0, NULL);
 }
 
-void ape_ssl_library_destroy()
-{
-    /* Since 1.1.0 OpenSSL frees its resources when the process exits */
-}
-
-static void ape_ssl_info_callback(const SSL *s, int where, int ret)
-{
-}
-
 ape_ssl_t *ape_ssl_init_ctx(const char *cert, const char *key)
 {
     ape_ssl_t *ssl = NULL;
@@ -229,7 +220,6 @@ ape_ssl_t *ape_ssl_init_ctx(const char *cert, const char *key)
     ssl      = malloc(sizeof(*ssl));
     ssl->ctx = ctx;
     ssl->con = NULL;
-    SSL_CTX_set_info_callback(ssl->ctx, ape_ssl_info_callback);
     SSL_CTX_set_options(ssl->ctx, SSL_OP_ALL);
     SSL_CTX_set_read_ahead(ssl->ctx, 1);
 

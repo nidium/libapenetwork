@@ -117,13 +117,6 @@ int events_revent(struct _fdevent *ev, int i)
     return ev->revent(ev, i);
 }
 
-/*
-int events_reload(struct _fdevent *ev)
-{
-    return ev->reload(ev);
-}
-*/
-
 int events_init(ape_global *ape)
 {
     ape->events.basemem = APE_DEFAULT_EVENTS_SIZE;
@@ -146,8 +139,6 @@ int events_init(ape_global *ape)
             return event_iocp_init(&ape->events);
             break;
         case EVENT_UNKNOWN:
-        case EVENT_DEVPOLL:
-        case EVENT_POLL:
         default:
             break;
     }
@@ -171,7 +162,6 @@ void events_destroy(struct _fdevent *ev)
     ev->del             = NULL;
     ev->poll            = NULL;
     ev->revent          = NULL;
-    ev->reload          = NULL;
     ev->setsize         = NULL;
     ev->get_current_evd = NULL;
     ev->wakeup          = NULL;

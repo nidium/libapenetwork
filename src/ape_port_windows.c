@@ -10,7 +10,7 @@
 
 #ifdef _WIN32
 
-#include <bcrypt.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -94,14 +94,6 @@ ssize_t ape_writev(int fd, const struct iovec *iov, int iovcnt)
     }
 
     return (ssize_t)sent;
-}
-
-int ape_random_bytes(void *buf, size_t len)
-{
-    return BCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)len,
-                           BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0
-               ? 0
-               : -1;
 }
 
 int vasprintf(char **strp, const char *fmt, va_list ap)

@@ -10,7 +10,6 @@
 #include "ape_common.h"
 #include "ape_buffer.h"
 #include "ape_pool.h"
-#include <lz4.h>
 
 #ifndef _WIN32
 #include <sys/socket.h>
@@ -42,8 +41,7 @@
 
 enum ape_socket_flags
 {
-    APE_SOCKET_WOULD_BLOCK = (1 << 0),
-    APE_SOCKET_CORK        = (1 << 1)
+    APE_SOCKET_WOULD_BLOCK = (1 << 0)
 };
 
 enum ape_socket_proto
@@ -97,16 +95,12 @@ typedef struct
     void *arg;
 } ape_socket_callbacks;
 
-#define APE_LZ4_COMPRESS_TX (1 << 1)
-#define APE_LZ4_COMPRESS_RX (1 << 2)
-
 /* Jobs pool */
 /* (1 << 0) is reserved */
 #define APE_SOCKET_JOB_WRITEV (1 << 1)
 #define APE_SOCKET_JOB_SENDFILE (1 << 2)
 #define APE_SOCKET_JOB_SHUTDOWN (1 << 3)
 #define APE_SOCKET_JOB_ACTIVE (1 << 4)
-#define APE_SOCKET_JOB_IOV (1 << 5)
 
 typedef struct _ape_socket_jobs_t
 {
@@ -126,43 +120,11 @@ struct _ape_socket
     ape_socket_callbacks callbacks;
 
     void *ctx;  /* public pointer */
-    void *_ctx; /* internal public pointer */
     ape_global *ape;
-    ape_socket *parent; /* server socket in case of client */
 
     ape_timer_t *delay_timer;
 
     struct _ape_dns_cb_argv *dns_state;
-
-    struct
-    {
-        struct
-        {
-            LZ4_stream_t *ctx;
-            char *cmp_buffer;
-            char *dict_buffer;
-        } tx;
-
-        struct
-        {
-            LZ4_streamDecode_t *ctx;
-            struct
-            {
-                char *data;
-                int pos;
-            } dict_buffer;
-
-            struct
-            {
-                char *data;
-                int used;
-                int size;
-            } buffer;
-
-            uint32_t decompress_position;
-            uint32_t current_block_size;
-        } rx;
-    } lz4;
 
     struct
     {
@@ -192,15 +154,11 @@ struct _ape_socket
 
     uint16_t remote_port;
     uint16_t local_port;
-    size_t max_buffer_memory_mb;
+    /* Written, and not taken by the system yet */
     size_t current_buffer_memory_bytes;
-
 };
 
 #define APE_SOCKET_FD(socket) socket->s.fd
-#define APE_SOCKET_IS_LZ4(socket, onwhat) (socket->lz4.onwhat.ctx)
-
-#define APE_SOCKET_PACKET_FREE (1 << 1)
 
 typedef struct _ape_socket_packet
 {
@@ -231,9 +189,6 @@ const char *APE_socket_get_verify_error(ape_socket *socket);
 
 ape_socket *APE_socket_new(uint8_t pt, int from, ape_global *ape);
 
-void APE_socket_enable_lz4(ape_socket *socket, int rxtx);
-void APE_socket_setBufferMaxSize(ape_socket *socket, size_t MB);
-
 void APE_socket_shutdown_delay(ape_socket *socket, int ms);
 void APE_socket_shutdown(ape_socket *socket);
 void APE_socket_shutdown_now(ape_socket *socket);
@@ -253,7 +208,6 @@ int APE_socket_write(ape_socket *socket,
                      void *data,
                      size_t len,
                      ape_socket_data_autorelease data_type);
-int APE_socket_writev(ape_socket *socket, const struct iovec *iov, int iovcnt);
 /*
     Gather the next writes, until APE_socket_uncork() : a message written in
     several parts (headers then body, a frame then its payload) is sent as
@@ -284,8 +238,5 @@ int ape_socket_write_udp(ape_socket *from,
 }
 #endif
 
-/*int ape_socket_write_file(ape_socket *socket, const char *file,
-        ape_global *ape);
-*/
 #endif
 

@@ -28,17 +28,9 @@ struct _ape_timer_t {
     uint64_t schedule;
     /* Time of the last ape_timers_process() that executed it */
     uint64_t last_process;
-    int nexec;
     APE_timer_callback_t callback;
     APE_timer_callback_t clearfunc;
     void *arg;
-
-    struct {
-        unsigned int nexec;
-        unsigned int max;
-        unsigned int min;
-        unsigned int totaltime;
-    } stats;
 
     /* Position in the heap, or TIMER_NOT_IN_HEAP */
     size_t heap_index;
@@ -268,7 +260,6 @@ void ape_timers_process(ape_global *ape_ctx)
     while (timers->heap_len > 0) {
         uint64_t start, end;
         int ret;
-        unsigned int duration;
 
         cur = timers->heap[0];
 
@@ -319,16 +310,6 @@ void ape_timers_process(ape_global *ape_ctx)
             }
         }
 
-        duration = end - start;
-
-        if (cur->stats.max < duration / 1000000) {
-            cur->stats.max = duration / 1000000;
-        }
-        if (cur->stats.min == 0 || duration / 1000000 < cur->stats.min) {
-            cur->stats.min = duration / 1000000;
-        }
-        cur->stats.nexec++;
-        cur->stats.totaltime += duration / 1000000;
     }
 
     timers->processing--;
@@ -361,16 +342,6 @@ int64_t ape_timers_next_ns(ape_global *ape_ctx)
     return (int64_t)(schedule - now);
 }
 
-int APE_timer_getflags(ape_timer_t *timer)
-{
-    return timer->flags;
-}
-
-void APE_timer_setflags(ape_timer_t *timer, int flags)
-{
-    timer->flags = flags;
-}
-
 void APE_timer_unprotect(ape_timer_t *timer)
 {
     timer->flags &= ~APE_TIMER_IS_PROTECTED;
@@ -400,11 +371,6 @@ ape_timer_t *APE_timer_getbyid(ape_global *ape_ctx, uint64_t identifier)
     }
 
     return NULL;
-}
-
-void *APE_timer_getarg(ape_timer_t *timer)
-{
-    return timer->arg;
 }
 
 uint64_t APE_timer_getid(ape_timer_t *timer)
@@ -523,31 +489,6 @@ void APE_timer_destroy(ape_global *ape_ctx, ape_timer_t *timer)
     ape_timer_destroy(timers, timer);
 }
 
-void ape_timer_stats_print(ape_timer_t *timer)
-{
-    APE_DEBUG("libapenetwork", "[Timers] %zd\t\t%d\t\t%d\t\t%d\t\t%d\t\t%d\n", timer->identifier,
-           timer->stats.nexec, timer->stats.totaltime, timer->stats.max,
-           timer->stats.min,
-           (timer->stats.nexec == 0
-                ? timer->stats.totaltime
-                : timer->stats.totaltime / timer->stats.nexec));
-}
-
-void ape_timers_stats_print(ape_global *ape_ctx)
-{
-    ape_timer_t *cur;
-    ape_timers *timers = &ape_ctx->timersng;
-    size_t i;
-
-    APE_DEBUG("libapenetwork", "[Timers] Id\t\ttimes\texec\t\tmax\t\tmin\t\tavg\n");
-    for (i = 0; i < timers->heap_len; i++) {
-        ape_timer_stats_print(timers->heap[i]);
-    }
-    for (cur = timers->pending; cur != NULL; cur = cur->next) {
-        ape_timer_stats_print(cur);
-    }
-}
-
 ape_timer_t *APE_timer_create(ape_global *ape_ctx, int ms,
                               APE_timer_callback_t cb, void *arg)
 {
@@ -571,11 +512,6 @@ ape_timer_t *APE_timer_create(ape_global *ape_ctx, int ms,
     timer->heap_index  = TIMER_NOT_IN_HEAP;
 
     timer->last_process = 0;
-
-    timer->stats.nexec     = 0;
-    timer->stats.totaltime = 0;
-    timer->stats.max       = 0;
-    timer->stats.min       = 0;
 
     if (timers->processing) {
         /* Not before the next ape_timers_process() */

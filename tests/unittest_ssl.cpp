@@ -25,7 +25,6 @@ TEST(SSL, Simple)
     EXPECT_TRUE(ssl->con == NULL);
 
     ape_ssl_destroy(ssl);
-    ape_ssl_library_destroy();
 }
 
 /*

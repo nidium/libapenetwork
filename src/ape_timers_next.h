@@ -47,19 +47,13 @@ void APE_timers_destroy_unprotected(ape_global *ape_ctx);
 void APE_timers_destroy_all(ape_global *ape_ctx);
 void APE_timer_clearbyid(ape_global *ape_ctx, uint64_t identifier, int force);
 void APE_timer_setlowresolution(ape_global *ape_ctx, int low);
-void APE_timer_setflags(ape_timer_t *timer, int flags);
-int APE_timer_getflags(ape_timer_t *timer);
 void APE_timer_unprotect(ape_timer_t *timer);
 void APE_timer_setclearfunc(ape_timer_t *timer, APE_timer_callback_t cb);
-
-void *APE_timer_getarg(ape_timer_t *timer);
 
 /* Execute the timers that are due */
 void ape_timers_process(ape_global *ape_ctx);
 /* The time to wait before the next one, in nanoseconds : 0 if it's already late */
 int64_t ape_timers_next_ns(ape_global *ape_ctx);
-void ape_timer_stats_print(ape_timer_t *timer);
-void ape_timers_stats_print(ape_global *ape_ctx);
 
 #ifdef __cplusplus
 }

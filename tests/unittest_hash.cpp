@@ -41,27 +41,23 @@ TEST(Hash, Hashstr)
 
 TEST(Hash, HashTableSimple)
 {
-    uint32_t value;
+    int one, two;
     ape_htable_t *table = NULL;
 
-    table = hashtbl_init(APE_HASH_INT);
+    table = hashtbl_init(APE_HASH_STR);
     EXPECT_TRUE(table != NULL);
 
-    hashtbl_append_val32(table, KEY1, strlen(KEY1), 123456);
-    value = hashtbl_seek_val32(table, KEY1, strlen(KEY1));
-    EXPECT_EQ(value, 123456);
+    hashtbl_append(table, KEY1, strlen(KEY1), &one);
+    EXPECT_EQ(hashtbl_seek(table, KEY1, strlen(KEY1)), &one);
 
-    hashtbl_append_val32(table, KEY2, strlen(KEY2), 234567);
-    value = hashtbl_seek_val32(table, KEY2, strlen(KEY2));
-    EXPECT_EQ(value, 234567);
+    hashtbl_append(table, KEY2, strlen(KEY2), &two);
+    EXPECT_EQ(hashtbl_seek(table, KEY2, strlen(KEY2)), &two);
 
     hashtbl_erase(table, KEY2, strlen(KEY2));
-    value = hashtbl_seek_val32(table, KEY2, strlen(KEY2));
-    EXPECT_EQ(value, 0);
+    EXPECT_EQ(hashtbl_seek(table, KEY2, strlen(KEY2)), nullptr);
 
     hashtbl_erase(table, KEY1, strlen(KEY1));
-    value = hashtbl_seek_val32(table, KEY1, strlen(KEY1));
-    EXPECT_EQ(value, 0);
+    EXPECT_EQ(hashtbl_seek(table, KEY1, strlen(KEY1)), nullptr);
 
     hashtbl_free(table);
 }

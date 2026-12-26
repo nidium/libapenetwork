@@ -82,21 +82,6 @@ ape_global *APE_init()
 
     events_init(ape);
 
-    ape->failed_write_count    = 0;
-    ape->total_memory_buffered = 0;
-
-#ifdef _WIN32
-    /* ape_random_bytes() */
-    ape->urandom_fd = -1;
-#else
-    ape->urandom_fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-
-    if (ape->urandom_fd == -1) {
-        printf("Can not open /dev/urandom\n");
-        return NULL;
-    }
-#endif
-
     g_APEThreadContext = ape;
 
     return ape;
@@ -119,11 +104,7 @@ void APE_destroy(ape_global *ape)
     if (ape->ssl_global_ctx) {
         ape_ssl_destroy(ape->ssl_global_ctx);
     }
-    ape_ssl_library_destroy();
 
-#ifndef _WIN32
-    close(ape->urandom_fd);
-#endif
     //  destroying rest
     free(ape);
 

@@ -336,7 +336,6 @@ int event_iocp_init(struct _fdevent *ev)
     ev->setsize         = event_iocp_setsize;
     ev->revent          = event_iocp_revent;
     /* Only for a fork() */
-    ev->reload          = NULL;
     ev->mod             = event_iocp_mod;
     ev->wakeup          = event_iocp_wakeup;
     ev->cleanup         = event_iocp_cleanup;

@@ -70,26 +70,6 @@ ape_pool_t *ape_pool_head_to_queue(ape_pool_list_t *list)
     return list->head;
 }
 
-ape_pool_t *ape_pool_head_to_current(ape_pool_list_t *list)
-{
-    ape_pool_t *head = list->head;
-
-    if (head == list->current) {
-        return head;
-    }
-
-    list->head          = head->next;
-    head->next          = list->current->next;
-    list->current->next = head;
-    list->current       = head;
-
-    if (head->next == NULL) {
-        list->queue = head;
-    }
-
-    return list->head;
-}
-
 ape_pool_t *ape_grow_pool(ape_pool_list_t *list, size_t n)
 {
     ape_pool_t *pool;
@@ -101,34 +81,6 @@ ape_pool_t *ape_grow_pool(ape_pool_list_t *list, size_t n)
     list->queue = (ape_pool_t *)(((char *)&pool[0]) + ((n - 1) * list->size));
 
     return pool;
-}
-
-void ape_destroy_pool_ordered(ape_pool_t *pool, ape_pool_clean_callback cleaner,
-                              void *ctx)
-{
-    ape_pool_t *tPool = NULL;
-
-    while (pool != NULL) {
-        if (cleaner != NULL) {
-            cleaner(pool, ctx);
-        }
-        if (pool->flags & APE_POOL_ALLOC) {
-            /*
-                Free the previous block.
-                We don't directly free the current block,
-                because ->next could be part of the same allocation.
-            */
-            if (tPool != NULL) {
-                free(tPool);
-            }
-            tPool = pool;
-        }
-        pool = pool->next;
-    }
-
-    if (tPool != NULL) {
-        free(tPool);
-    }
 }
 
 void ape_destroy_pool(ape_pool_t *pool)
@@ -186,30 +138,3 @@ void ape_destroy_pool_list_with_cleaner(ape_pool_list_t *list,
     ape_destroy_pool_with_cleaner(list->head, cleaner, ctx);
     free(list);
 }
-
-void ape_destroy_pool_list_ordered(ape_pool_list_t *list,
-                                   ape_pool_clean_callback cleaner, void *ctx)
-{
-    ape_destroy_pool_ordered(list->head, cleaner, ctx);
-    free(list);
-}
-
-void ape_pool_push(ape_pool_list_t *list, void *data)
-{
-    if (!list) {
-        return;
-    }
-
-    if (list->current->next == NULL) {
-        ape_grow_pool(list, 8);
-    }
-
-    list->current->ptr.data = data;
-    list->current           = list->current->next;
-}
-
-void ape_pool_rewind(ape_pool_list_t *list)
-{
-    list->current = list->head;
-}
-

@@ -49,7 +49,6 @@ typedef struct _websocket_state {
     void (*on_frame)(struct _websocket_state *, const unsigned char *, ssize_t,
                      int binary);
 
-    unsigned short int error;
     // ws_version version;
 
     struct {

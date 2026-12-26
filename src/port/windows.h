@@ -88,9 +88,6 @@ int ape_socket_errno(void);
 /* writev() on a socket, with WSASend(). Sets errno (EAGAIN...) on failure */
 ssize_t ape_writev(int fd, const struct iovec *iov, int iovcnt);
 
-/* Random bytes from the system. Returns 0 on success */
-int ape_random_bytes(void *buf, size_t len);
-
 /* WSAStartup(), once per process */
 void ape_winsock_init(void);
 

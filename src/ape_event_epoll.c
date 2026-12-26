@@ -157,24 +157,6 @@ static void event_epoll_wakeup_ack(struct _fdevent *ev)
     } while (ret == -1 && errno == EINTR);
 }
 
-static int event_epoll_reload(struct _fdevent *ev)
-{
-    int nfd;
-    if ((nfd = dup(ev->epoll_fd)) != -1) {
-        close(nfd);
-        close(ev->epoll_fd);
-    }
-    if ((ev->epoll_fd = epoll_create(1)) == -1) {
-        return 0;
-    }
-
-    if (ev->wakeup) {
-        event_epoll_add(ev, &ev->wakeup_evd, EVENT_READ | EVENT_LEVEL);
-    }
-
-    return 1;
-}
-
 int event_epoll_init(struct _fdevent *ev)
 {
     if ((ev->epoll_fd = epoll_create1(EPOLL_CLOEXEC)) == -1) {
@@ -189,7 +171,6 @@ int event_epoll_init(struct _fdevent *ev)
     ev->get_current_evd = event_epoll_get_evd;
     ev->setsize         = event_epoll_setsize;
     ev->revent          = event_epoll_revent;
-    ev->reload          = event_epoll_reload;
     ev->mod             = event_epoll_mod;
 
     if ((ev->wakeup_evd.fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) != -1) {
