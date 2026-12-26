@@ -90,7 +90,6 @@ struct _ape_global {
     } turn;
 
     int urandom_fd;
-    ape_logger_t logger;
 };
 
 #endif

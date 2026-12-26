@@ -177,7 +177,7 @@ static int event_epoll_reload(struct _fdevent *ev)
 
 int event_epoll_init(struct _fdevent *ev)
 {
-    if ((ev->epoll_fd = epoll_create(1)) == -1) {
+    if ((ev->epoll_fd = epoll_create1(EPOLL_CLOEXEC)) == -1) {
         return 0;
     }
 

@@ -161,15 +161,17 @@ static int stop_loop(void *param)
 }
 
 struct order_timer {
-    std::vector<int> *order;
+    std::vector<const order_timer *> *order;
     int ms;
+    /* When it was created */
+    std::chrono::steady_clock::time_point before, after;
 };
 
 static int order_cb(void *param)
 {
     struct order_timer *t = (struct order_timer *)param;
 
-    t->order->push_back(t->ms);
+    t->order->push_back(t);
 
     return 0;
 }
@@ -178,7 +180,7 @@ static int order_cb(void *param)
 TEST(TimersNg, Order)
 {
     ape_global *g_ape = APE_init();
-    std::vector<int> order;
+    std::vector<const order_timer *> order;
     std::vector<order_timer> timers(300);
 
     srand(42);
@@ -187,7 +189,9 @@ TEST(TimersNg, Order)
         t.order = &order;
         t.ms    = 1 + rand() % 40;
 
+        t.before = std::chrono::steady_clock::now();
         APE_timer_create(g_ape, t.ms, order_cb, &t);
+        t.after = std::chrono::steady_clock::now();
     }
 
     APE_timer_create(g_ape, 80, stop_loop, NULL);
@@ -195,10 +199,19 @@ TEST(TimersNg, Order)
     ape_running = 1;
     APE_loop_run(g_ape);
 
-    ASSERT_EQ(order.size(), timers.size());
+    EXPECT_EQ(order.size(), timers.size());
 
+    /*
+        Each was made at some time between |before| and |after|. Two of them are
+        in the wrong order only if it's true whatever these times were : the
+        machine can stop for a while between two (it did on the CI).
+    */
     for (size_t i = 1; i < order.size(); i++) {
-        EXPECT_LE(order[i - 1], order[i]) << "at " << i;
+        const order_timer *a = order[i - 1], *b = order[i];
+
+        EXPECT_LE(a->before + std::chrono::milliseconds(a->ms),
+                  b->after + std::chrono::milliseconds(b->ms))
+            << "at " << i;
     }
 
     APE_destroy(g_ape);

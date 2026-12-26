@@ -32,6 +32,12 @@ ape_global *APE_init()
     ape_global *ape;
     struct _fdevent *fdev;
 
+    /* Kept in a thread local storage */
+    if (g_APEThreadContext != NULL) {
+        printf("[Error] An instance of APE already exists in the current thread\n");
+        return NULL;
+    }
+
 #ifdef _WIN32
     ape_winsock_init();
 #else
@@ -59,7 +65,6 @@ ape_global *APE_init()
     ape->timersng.heap_size             = 0;
     ape->timersng.pending               = NULL;
     ape->timersng.processing            = 0;
-    ape->timersng.head_async            = NULL;
     ape->timersng.last_identifier       = 0;
 
     ape->ctx          = NULL;
@@ -84,20 +89,13 @@ ape_global *APE_init()
     /* ape_random_bytes() */
     ape->urandom_fd = -1;
 #else
-    ape->urandom_fd = open("/dev/urandom", O_RDONLY);
+    ape->urandom_fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
 
     if (ape->urandom_fd == -1) {
         printf("Can not open /dev/urandom\n");
         return NULL;
     }
 #endif
-    memset(&ape->logger, 0, sizeof(ape->logger));
-
-    /* Store ape in a Thread local storage */
-    if (g_APEThreadContext != NULL) {
-        printf("[Error] An instance of APE already exists in the current thread\n");
-        return NULL;
-    }
 
     g_APEThreadContext = ape;
 
@@ -119,7 +117,6 @@ void APE_destroy(ape_global *ape)
     APE_timers_destroy_all(ape);
 
     if (ape->ssl_global_ctx) {
-        ape_ssl_shutdown(ape->ssl_global_ctx);
         ape_ssl_destroy(ape->ssl_global_ctx);
     }
     ape_ssl_library_destroy();
@@ -127,9 +124,6 @@ void APE_destroy(ape_global *ape)
 #ifndef _WIN32
     close(ape->urandom_fd);
 #endif
-    if (ape->logger.cleanup) {
-        ape->logger.cleanup(ape->logger.ctx, ape->logger.cb_args);
-    }
     //  destroying rest
     free(ape);
 

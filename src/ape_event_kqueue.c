@@ -88,14 +88,7 @@ static int event_kqueue_poll(struct _fdevent *ev, int64_t timeout_ns)
 
 static ape_event_descriptor *event_kqueue_get_evd(struct _fdevent *ev, int i)
 {
-    ape_event_descriptor *evd = (ape_event_descriptor *)ev->events[i].udata;
-
-    /* Only sockets have a state : the other descriptors are smaller */
-    if (evd->type == APE_EVENT_SOCKET
-        && ((ape_socket *)evd)->states.state == APE_SOCKET_ST_OFFLINE) {
-        return NULL;
-    }
-    return evd;
+    return (ape_event_descriptor *)ev->events[i].udata;
 }
 
 static void event_kqueue_setsize(struct _fdevent *ev, int size)

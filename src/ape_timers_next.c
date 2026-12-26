@@ -9,8 +9,6 @@
 #include <stdlib.h>
 #include <stdio.h>
 
-static void process_async(ape_timers *timers);
-static void del_async_all(ape_timers *timers);
 static void ape_timer_destroy(ape_timers *timers, ape_timer_t *timer);
 
 /*
@@ -48,14 +46,6 @@ struct _ape_timer_t {
     /* Pending list */
     struct _ape_timer_t *next;
     struct _ape_timer_t *prev;
-};
-
-struct _ape_timer_async_t {
-    APE_timer_callback_t callback;
-    APE_timer_callback_t clearfunc;
-
-    void *arg;
-    struct _ape_timer_async_t *next;
 };
 
 #if defined(__APPLE__)
@@ -258,14 +248,12 @@ static void pending_flush(ape_timers *timers)
     }
 }
 
-int64_t ape_timers_process_ns(ape_global *ape_ctx)
+void ape_timers_process(ape_global *ape_ctx)
 {
     ape_timers *timers = &ape_ctx->timersng;
 
     ape_timer_t *cur;
     uint64_t now, last_id;
-
-    process_async(timers);
 
     now     = monotonic_time_ns();
     last_id = timers->last_identifier;
@@ -346,42 +334,31 @@ int64_t ape_timers_process_ns(ape_global *ape_ctx)
     timers->processing--;
 
     pending_flush(timers);
+}
 
-    process_async(timers);
-
-    /* The asyncs could have cleared timers */
-    if (timers->pending != NULL) {
-        pending_flush(timers);
-    }
+int64_t ape_timers_next_ns(ape_global *ape_ctx)
+{
+    ape_timers *timers = &ape_ctx->timersng;
+    uint64_t now, schedule;
 
     if (timers->heap_len == 0) {
-        return (int64_t)APE_TIMER_RESOLUTION * 1000000;
+        /* Nothing to wait for but the events */
+        return (int64_t)1000 * 1000000;
     }
 
-    now = monotonic_time_ns();
-    cur = timers->heap[0];
-
-    // APE_DEBUG("libapenetwork", "[Timers] Next timer in : %lld\n", cur->schedule - now);
-
-    if (timers->run_in_low_resolution) {
-        return ape_max((int64_t)100 * 1000000,
-                       (int64_t)(cur->schedule - now));
-    }
+    now      = monotonic_time_ns();
+    schedule = timers->heap[0]->schedule;
 
     /* Already late */
-    if (cur->schedule <= now) {
+    if (schedule <= now) {
         return 0;
     }
 
-    return (int64_t)(cur->schedule - now);
-}
+    if (timers->run_in_low_resolution) {
+        return ape_max((int64_t)100 * 1000000, (int64_t)(schedule - now));
+    }
 
-/* In milliseconds, at least 1 */
-int ape_timers_process(ape_global *ape_ctx)
-{
-    int64_t ns = ape_timers_process_ns(ape_ctx);
-
-    return ape_max(1, (int)((ns + 500000) / 1000000));
+    return (int64_t)(schedule - now);
 }
 
 int APE_timer_getflags(ape_timer_t *timer)
@@ -402,34 +379,6 @@ void APE_timer_unprotect(ape_timer_t *timer)
 void APE_timer_setclearfunc(ape_timer_t *timer, APE_timer_callback_t cb)
 {
     timer->clearfunc = cb;
-}
-
-void APE_async_setclearfunc(ape_timer_async_t *async, APE_timer_callback_t cb)
-{
-    async->clearfunc = cb;
-}
-
-static void process_async(ape_timers *timers)
-{
-    ape_timer_async_t *cur = timers->head_async;
-
-    /*
-        Don't put this after the loop in the
-        case new async are created within the loop
-    */
-    timers->head_async = NULL;
-
-    while (cur != NULL) {
-        ape_timer_async_t *ctmp = cur->next;
-
-        cur->callback(cur->arg);
-        if (cur->clearfunc) {
-            cur->clearfunc(cur->arg);
-        }
-
-        free(cur);
-        cur = ctmp;
-    }
 }
 
 ape_timer_t *APE_timer_getbyid(ape_global *ape_ctx, uint64_t identifier)
@@ -512,10 +461,16 @@ static void timers_destroy(ape_timers *timers, int unprotected_only)
             continue;
         }
 
-        ape_timer_destroy(timers, cur);
-    }
+        if (cur->executing) {
+            /* Destroyed once its callback returned */
+            cur->flags |= APE_TIMER_IS_CLEARED;
+            continue;
+        }
 
-    del_async_all(timers);
+        ape_timer_destroy(timers, cur);
+        /* Its clear function could destroy the next one */
+        next = timers->pending;
+    }
 }
 
 void APE_timers_destroy_unprotected(ape_global *ape_ctx)
@@ -534,23 +489,6 @@ void APE_timers_destroy_all(ape_global *ape_ctx)
 
         timers->heap      = NULL;
         timers->heap_size = 0;
-    }
-}
-
-static void del_async_all(ape_timers *timers)
-{
-    ape_timer_async_t *async = timers->head_async;
-
-    timers->head_async = NULL;
-
-    while (async != NULL) {
-        ape_timer_async_t *tmp = async->next;
-        if (async->clearfunc) {
-            async->clearfunc(async->arg);
-        }
-        free(async);
-
-        async = tmp;
     }
 }
 
@@ -607,54 +545,6 @@ void ape_timers_stats_print(ape_global *ape_ctx)
     }
     for (cur = timers->pending; cur != NULL; cur = cur->next) {
         ape_timer_stats_print(cur);
-    }
-}
-
-ape_timer_async_t *APE_async(ape_global *ape_ctx, APE_timer_callback_t cb,
-                             void *arg)
-{
-    ape_timer_async_t *async
-        = (ape_timer_async_t *)malloc(sizeof(ape_timer_async_t));
-    ape_timers *timers = &ape_ctx->timersng;
-
-    async->callback  = cb;
-    async->clearfunc = NULL;
-    async->next      = timers->head_async;
-    async->arg       = arg;
-
-    timers->head_async = async;
-
-    return async;
-}
-
-/* Cancel an async that has not been executed yet */
-void APE_async_destroy(ape_global *ape_ctx, ape_timer_async_t *async)
-{
-    ape_timers *timers      = &ape_ctx->timersng;
-    ape_timer_async_t *cur  = timers->head_async;
-    ape_timer_async_t *prev = NULL;
-
-    if (async == NULL) {
-        return;
-    }
-
-    while (cur != NULL) {
-        if (cur == async) {
-            if (prev == NULL) {
-                timers->head_async = cur->next;
-            } else {
-                prev->next = cur->next;
-            }
-
-            if (cur->clearfunc) {
-                cur->clearfunc(cur->arg);
-            }
-
-            free(cur);
-            return;
-        }
-        prev = cur;
-        cur  = cur->next;
     }
 }
 

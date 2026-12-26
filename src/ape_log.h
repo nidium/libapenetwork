@@ -40,6 +40,10 @@ typedef struct _ape_logger_t {
     void *                   ctx;
 } ape_logger_t;
 
+/*
+    The logger of the process. APE_log() and APE_logf() can be called from any
+    thread : so is the callback, which must not log.
+*/
 void APE_setlogger(const ape_log_lvl_t lvl,
     const ape_log_init_callback_t init, const ape_log_log_callback_t log,
     const ape_log_cleanup_callback_t cleanup, void *ctx);

@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -70,8 +71,38 @@ TEST(Logger,  Logger)
     EXPECT_TRUE(fwd == 1);
     fwd = APE_log(APE_LOG_INFO, "tag", "should not print");
     EXPECT_TRUE(fwd == 0);
-    if (g_ape->logger.cleanup) {
-        g_ape->logger.cleanup(g_ape->logger.ctx, g_ape->logger.cb_args);
-    }
+
+    // Runs the cleanup of the one above
+    APE_setlogger(APE_LOG_ERROR, NULL, NULL, NULL, NULL);
+    EXPECT_EQ(APE_log(APE_LOG_ERROR, "tag", "nobody listens"), 0);
+
+    APE_destroy(g_ape);
+}
+
+static void thread_log(void *ctx, void *cb_args, ape_log_lvl_t lvl,
+                       const char *tag, const char *buffer)
+{
+    static_cast<std::string *>(ctx)->append(buffer);
+}
+
+// A thread that has no loop logs as the others do
+TEST(Logger, FromAnotherThread)
+{
+    ape_global *ape = APE_init();
+    std::string lines;
+    int logged = 0;
+
+    APE_setlogger(APE_LOG_ERROR, NULL, thread_log, NULL, &lines);
+
+    std::thread thread([&] {
+        logged = APE_logf(APE_LOG_ERROR, "tag", "from %s", "a thread");
+    });
+    thread.join();
+
+    APE_setlogger(APE_LOG_ERROR, NULL, NULL, NULL, NULL);
+    APE_destroy(ape);
+
+    EXPECT_EQ(logged, 1);
+    EXPECT_EQ(lines, "from a thread");
 }
 

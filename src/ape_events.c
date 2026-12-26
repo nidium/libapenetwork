@@ -158,7 +158,13 @@ int events_init(ape_global *ape)
 void events_destroy(struct _fdevent *ev)
 {
     /* free should be delegated to the corresponding subclass */
-    free(ev->events); // @TODO:  del events and close fd's?
+    free(ev->events);
+
+#ifdef USE_KQUEUE_HANDLER
+    close(ev->kq_fd);
+#elif defined USE_EPOLL_HANDLER
+    close(ev->epoll_fd);
+#endif
 
     ev->add             = NULL;
     ev->mod             = NULL;

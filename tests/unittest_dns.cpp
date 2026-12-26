@@ -31,7 +31,6 @@ TEST(DNS, Init)
     EXPECT_TRUE(g_ape->dns != NULL);
 
     APE_destroy(g_ape);
-    EXPECT_TRUE(g_ape->dns == NULL);
 }
 
 static int never_called(const char *ip, void *arg, int status)
@@ -116,3 +115,68 @@ TEST(DNS, Resolve)
     APE_destroy(g_ape);
 }
 
+#ifdef __APPLE__
+#include <sys/socket.h>
+#include <unistd.h>
+
+struct lost_query {
+    ape_dns_state *other;
+    int *ended;
+};
+
+// The first one told cancels the other, as a script that closes its sockets does
+static int lost_connection(const char *ip, void *arg, int status)
+{
+    struct lost_query *query = (struct lost_query *)arg;
+
+    EXPECT_NE(status, APE_DNS_SUCCESS);
+
+    if (query->other != NULL) {
+        ape_dns_invalidate(query->other);
+    }
+
+    ++*query->ended;
+    ape_running = 0;
+
+    return 0;
+}
+
+static int lost_timeout(void *arg)
+{
+    ape_running = 0;
+
+    return 0;
+}
+
+// mDNSResponder goes away (its connection is cut here) while queries wait
+TEST(DNS, ConnectionLost)
+{
+    ape_global *ape = APE_init();
+    int ended       = 0;
+    struct lost_query first = { NULL, &ended }, second = { NULL, &ended };
+
+    // The connection is made by the first query, and takes the first free number
+    int fd = dup(0);
+    close(fd);
+
+    ape_dns_state *a = ape_gethostbyname("one.nidium.invalid", lost_connection, &first, ape);
+    ape_dns_state *b = ape_gethostbyname("two.nidium.invalid", lost_connection, &second, ape);
+    ASSERT_TRUE(a != NULL && b != NULL);
+    first.other  = b;
+    second.other = a;
+
+    struct sockaddr_storage addr;
+    socklen_t len = sizeof(addr);
+    ASSERT_EQ(getsockname(fd, (struct sockaddr *)&addr, &len), 0);
+    ASSERT_EQ(addr.ss_family, AF_UNIX);
+    ASSERT_EQ(shutdown(fd, SHUT_RDWR), 0);
+
+    APE_timer_create(ape, 3000, lost_timeout, NULL);
+    ape_running = ape->is_running = 1;
+    APE_loop_run(ape);
+
+    EXPECT_EQ(ended, 1);
+
+    APE_destroy(ape);
+}
+#endif

@@ -175,6 +175,16 @@ static void ape_loop_dispatch_socket(ape_global *ape,
 
                     ape_socket_connected(cursocket);
 
+                    /*
+                        What the server sent before this was told already
+                        (the read above did nothing : it wasn't connected),
+                        and with TLS this starts the handshake, that a server
+                        that speaks first waits for.
+                    */
+                    if (cursocket->states.state == APE_SOCKET_ST_ONLINE) {
+                        ape_socket_read(cursocket);
+                    }
+
                 } else {
                     ape_socket_destroy(cursocket);
                 }
@@ -302,6 +312,16 @@ int64_t APE_loop_step(ape_global *ape, int64_t nexttimeout)
 
         cursocket = APE_EVENT_SOCKET_PTR(evd);
 
+        /*
+            Closed by an event before this one : its descriptor is gone, or
+            is already the one of something else. Only sockets have a state,
+            the other descriptors are smaller.
+        */
+        if (evd->type == APE_EVENT_SOCKET
+            && cursocket->states.state == APE_SOCKET_ST_OFFLINE) {
+            continue;
+        }
+
         bitev = events_revent(&ape->events, i);
 
         /* assuming that ape_event_descriptor is the first member */
@@ -344,13 +364,14 @@ int64_t APE_loop_step(ape_global *ape, int64_t nexttimeout)
         }
     }
 
-    int64_t next = ape_timers_process_ns(ape);
+    ape_timers_process(ape);
 
     if (ape->turn.end) {
         ape->turn.end(ape, ape->turn.arg);
     }
 
-    return next;
+    /* Last : what ends the turn makes timers too */
+    return ape_timers_next_ns(ape);
 }
 
 void APE_loop_run(ape_global *ape)

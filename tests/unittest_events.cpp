@@ -221,3 +221,63 @@ TEST(Events, WakeupCallbacks)
     ape_running = 1;
     APE_destroy(test.ape);
 }
+
+static int late_timer(void *arg)
+{
+    return 0;
+}
+
+static void late_turn_end(ape_global *ape, void *arg)
+{
+    if (*(int *)arg == 0) {
+        *(int *)arg = 1;
+        APE_timer_create(ape, 10, late_timer, NULL);
+    }
+}
+
+// A timer made by what ends the turn counts in how long the loop waits next
+TEST(Events, TimerOfTheEndOfATurn)
+{
+    ape_global *ape = APE_init();
+    int made        = 0;
+
+    ape->turn.end = late_turn_end;
+    ape->turn.arg = &made;
+
+    APE_timer_create(ape, 5000, late_timer, NULL);
+
+    int64_t next = APE_loop_step(ape, 0);
+
+    EXPECT_EQ(made, 1);
+    EXPECT_LE(next, 10 * 1000000);
+
+    APE_destroy(ape);
+}
+
+#ifndef _WIN32
+#include <unistd.h>
+
+// The number the next descriptor would have
+static int free_descriptor()
+{
+    int fd = dup(0);
+
+    close(fd);
+
+    return fd;
+}
+
+TEST(Events, DestroyClosesItsDescriptors)
+{
+    // What is opened once, and kept
+    APE_destroy(APE_init());
+
+    int before = free_descriptor();
+
+    for (int i = 0; i < 5; i++) {
+        APE_destroy(APE_init());
+    }
+
+    EXPECT_EQ(free_descriptor(), before);
+}
+#endif

@@ -56,6 +56,14 @@ static __inline int setnonblocking(int fd)
 #define setnonblocking(fd) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
 #endif
 
+#ifdef _WIN32
+/* The programs it runs inherit nothing */
+#define setcloseonexec(fd) (void)(fd)
+#define O_CLOEXEC O_NOINHERIT
+#else
+#define setcloseonexec(fd) fcntl((fd), F_SETFD, FD_CLOEXEC)
+#endif
+
 #ifndef SHUT_RDWR
 #define SHUT_RDWR 2
 #endif
@@ -133,6 +141,25 @@ static void ape_socket_free_lz4(ape_socket *socket)
     }
 }
 
+/*
+    The descriptors aren't for the programs this process runs : a child that
+    kept one would keep the connection open.
+*/
+static int ape_socket_open(int family, int type)
+{
+#ifdef SOCK_CLOEXEC
+    return socket(family, type | SOCK_CLOEXEC, 0);
+#else
+    int fd = (int)socket(family, type, 0);
+
+    if (fd != -1) {
+        setcloseonexec(fd);
+    }
+
+    return fd;
+#endif
+}
+
 ape_socket *APE_socket_new(uint8_t pt, int from, ape_global *ape)
 {
     int sock  = from,
@@ -141,13 +168,13 @@ ape_socket *APE_socket_new(uint8_t pt, int from, ape_global *ape)
 
     _nco++;
 
-    if ((sock == 0
-         && (sock
-             = socket((pt == APE_SOCKET_PT_UNIX ? AF_UNIX
-                                                : AF_INET) /* TODO AF_INET6 */,
-                      proto, 0))
-                == -1)
-        || setnonblocking(sock) == -1) {
+    if (sock == 0) {
+        sock = ape_socket_open(
+            pt == APE_SOCKET_PT_UNIX ? AF_UNIX : AF_INET /* TODO AF_INET6 */,
+            proto);
+    }
+
+    if (sock == -1 || setnonblocking(sock) == -1) {
 
         APE_ERROR("libapenetwork", "[Socket] Can not create socket(%d) : %s\n", SOCKERRNO,
                strerror(SOCKERRNO));
@@ -368,9 +395,14 @@ static int ape_socket_connect_ready_to_connect(const char *remote_ip, void *arg,
                                                int status)
 {
     ape_socket *socket = arg;
-    struct sockaddr_in addr;
-    struct sockaddr *punaddr;
+    union {
+        struct sockaddr addr;
+        struct sockaddr_in in;
+        struct sockaddr_un un;
+    } remote;
+    socklen_t len;
 
+    memset(&remote, 0, sizeof(remote));
     socket->dns_state = NULL;
 
 #ifdef _HAS_DNS_SUPPORT
@@ -381,26 +413,28 @@ static int ape_socket_connect_ready_to_connect(const char *remote_ip, void *arg,
 #endif
 
     if (socket->states.proto == APE_SOCKET_PT_UNIX) {
-        struct sockaddr_un unixaddr;
+        size_t pathlen = strlen(remote_ip);
 
-        unixaddr.sun_family = AF_UNIX;
-        memset(unixaddr.sun_path, 0, sizeof(unixaddr.sun_path));
-        memcpy(unixaddr.sun_path, remote_ip,
-               ape_min(strlen(remote_ip), sizeof(unixaddr.sun_path) - 1));
+        /* A path that is cut would be the one of something else */
+        if (pathlen >= sizeof(remote.un.sun_path)) {
+            APE_ERROR("libapenetwork", "[Socket] the path of a socket is too long\n");
+            ape_socket_destroy(socket);
+            return -1;
+        }
 
-        punaddr = (struct sockaddr *)&unixaddr;
+        remote.un.sun_family = AF_UNIX;
+        memcpy(remote.un.sun_path, remote_ip, pathlen);
+
+        len = sizeof(remote.un);
     } else {
+        remote.in.sin_family      = AF_INET;
+        remote.in.sin_port        = htons(socket->remote_port);
+        remote.in.sin_addr.s_addr = inet_addr(remote_ip);
 
-        addr.sin_family      = AF_INET;
-        addr.sin_port        = htons(socket->remote_port);
-        addr.sin_addr.s_addr = inet_addr(remote_ip);
-        memset(&(addr.sin_zero), '\0', 8);
-
-        punaddr = (struct sockaddr *)&addr;
+        len = sizeof(remote.in);
     }
-    int ntry = 0;
-retry_connect:
-    if (socket->local_port != 0) {
+
+    if (socket->local_port != 0 && socket->states.proto != APE_SOCKET_PT_UNIX) {
         struct sockaddr_in addr_loc;
         addr_loc.sin_family      = AF_INET;
         addr_loc.sin_port        = htons(socket->local_port);
@@ -411,25 +445,16 @@ retry_connect:
             == -1) {
             APE_ERROR("libapenetwork", "[Socket] bind() error(%d) on %d : %s\n", SOCKERRNO,
                    socket->s.fd, strerror(SOCKERRNO));
+            ape_socket_destroy(socket);
             return -1;
         }
     }
 
-    if (connect(socket->s.fd, punaddr, sizeof(struct sockaddr)) == -1
+    if (connect(socket->s.fd, &remote.addr, len) == -1
         && (SOCKERRNO != EWOULDBLOCK && SOCKERRNO != EAGAIN
             && SOCKERRNO != EINPROGRESS)) {
-        APE_ERROR("libapenetwork", "[Socket] connect() error(%d) on %d : %s (retry : %d)\n",
-               SOCKERRNO, socket->s.fd, strerror(SOCKERRNO), ntry);
-
-        switch (SOCKERRNO) {
-            case EADDRNOTAVAIL:
-                ntry++;
-                if (ntry < 10) {
-                    goto retry_connect;
-                }
-            default:
-                break;
-        }
+        APE_ERROR("libapenetwork", "[Socket] connect() error(%d) on %d : %s\n",
+               SOCKERRNO, socket->s.fd, strerror(SOCKERRNO));
 
         ape_socket_destroy(socket);
         return -1;
@@ -458,7 +483,7 @@ int APE_socket_connect(ape_socket *socket, uint16_t port,
     if (!socket) {
         return -1;
     }
-    if (port == 0) {
+    if (port == 0 && socket->states.proto != APE_SOCKET_PT_UNIX) {
         ape_socket_destroy(socket);
         return -1;
     }
@@ -763,7 +788,7 @@ int APE_sendfile(ape_socket *socket, const char *file)
     /* The file goes after what was written before it */
     ape_socket_cork_flush(socket);
 
-    if ((fd = open(file, O_RDONLY | O_BINARY)) == -1) {
+    if ((fd = open(file, O_RDONLY | O_BINARY | O_CLOEXEC)) == -1) {
         APE_ERROR("libapenetwork", "[Socket] Failed to open %s - %s\n", file, strerror(errno));
         return 0;
     }
@@ -896,7 +921,8 @@ static void ape_socket_cork_flush(ape_socket *socket)
 
 void APE_socket_cork(ape_socket *socket)
 {
-    if (socket) {
+    /* A datagram is what was given to one write */
+    if (socket && socket->states.proto != APE_SOCKET_PT_UDP) {
         socket->cork.depth++;
     }
 }
@@ -971,7 +997,7 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
 
         ERR_clear_error();
 
-        if ((w = ape_ssl_write(socket->SSL.ssl, data, len)) == -1) {
+        if ((w = ape_ssl_write(socket->SSL.ssl, data, len)) <= 0) {
             unsigned long err = SSL_get_error(socket->SSL.ssl->con, w);
             switch (err) {
                 case SSL_ERROR_ZERO_RETURN:
@@ -1155,6 +1181,8 @@ int ape_socket_do_jobs(ape_socket *socket)
 #endif
     ape_socket_jobs_t *job;
     struct iovec chunks[max_chunks];
+    /* A datagram is what was given to one write */
+    const size_t nchunks = socket->states.proto == APE_SOCKET_PT_UDP ? 1 : max_chunks;
     job = (ape_socket_jobs_t *)socket->jobs.head;
 
     while (job != NULL && (job->pool.flags & APE_SOCKET_JOB_ACTIVE)) {
@@ -1175,7 +1203,7 @@ int ape_socket_do_jobs(ape_socket *socket)
                         if ((n = ape_ssl_write(socket->SSL.ssl,
                                                packet->pool.ptr.data,
                                                packet->len))
-                            == -1) {
+                            <= 0) {
 
                             unsigned long err
                                 = SSL_get_error(socket->SSL.ssl->con, n);
@@ -1192,6 +1220,10 @@ int ape_socket_do_jobs(ape_socket *socket)
                                     return 0;
                             }
                         }
+                        /* What HTTPServer waits for before it asks for more */
+                        socket->ape->total_memory_buffered -= packet->len;
+                        socket->current_buffer_memory_bytes -= packet->len;
+
                         ape_socket_release_data(packet->pool.ptr.data,
                                                 packet->data_type);
                         packet->pool.ptr.data = NULL;
@@ -1201,7 +1233,7 @@ int ape_socket_do_jobs(ape_socket *socket)
                 } else {
 
                 chunk:
-                    for (i = 0; packet != NULL && i < max_chunks; i++) {
+                    for (i = 0; packet != NULL && i < nchunks; i++) {
                         if (packet->pool.ptr.data == NULL) {
                             break;
                         }
@@ -1415,8 +1447,13 @@ int ape_socket_accept(ape_socket *socket)
     ape_socket *client;
 
     while (1) { /* walk through backlog */
-        fd = accept(socket->s.fd, (struct sockaddr *)&their_addr,
-                    &sin_size);
+#ifdef __linux__
+        fd = accept4(socket->s.fd, (struct sockaddr *)&their_addr, &sin_size,
+                     SOCK_CLOEXEC);
+#else
+        fd = (int)accept(socket->s.fd, (struct sockaddr *)&their_addr,
+                         &sin_size);
+#endif
 
         if (fd == -1) {
             int err = SOCKERRNO;
@@ -1429,7 +1466,15 @@ int ape_socket_accept(ape_socket *socket)
             break;
         }
 
-        client = APE_socket_new(socket->states.proto, fd, socket->ape);
+#ifndef __linux__
+        setcloseonexec(fd);
+#endif
+
+        if ((client = APE_socket_new(socket->states.proto, fd, socket->ape))
+            == NULL) {
+            sclose(fd);
+            continue;
+        }
 
         memcpy(&client->sockaddr, &their_addr, sizeof(struct sockaddr_in));
 
@@ -1443,6 +1488,12 @@ int ape_socket_accept(ape_socket *socket)
         if (APE_SOCKET_ISSECURE(socket)) {
             client->SSL.ssl
                 = ape_ssl_init_con(socket->SSL.ssl, client->s.fd, 1);
+
+            if (client->SSL.ssl == NULL) {
+                APE_socket_remove_callbacks(client);
+                ape_socket_destroy(client);
+                continue;
+            }
         }
 
         events_add((ape_event_descriptor *)client, EVENT_READ | EVENT_WRITE,
@@ -1451,6 +1502,11 @@ int ape_socket_accept(ape_socket *socket)
         if (socket->callbacks.on_connect != NULL) {
             socket->callbacks.on_connect(socket, client, socket->ape,
                                          socket->callbacks.arg);
+        }
+
+        /* Closed by its callback */
+        if (socket->states.state != APE_SOCKET_ST_ONLINE) {
+            break;
         }
     }
 
@@ -1464,16 +1520,15 @@ int ape_socket_read_udp(ape_socket *server)
     struct sockaddr_in address;
     socklen_t address_len = sizeof(struct sockaddr_in);
 
-    char buff[MAX_PACKET_SIZE_UDP];
+    /* And the final 0 */
+    char buff[MAX_PACKET_SIZE_UDP + 1];
     int rlen = 0;
 
-    while ((rlen = recvfrom(server->s.fd, buff, MAX_PACKET_SIZE_UDP, 0,
-                            (struct sockaddr *)&address, &address_len))
-           > 0) {
-
-        if (rlen < 1) {
-            return 0;
-        }
+    /* A datagram can be empty, and the callback can close the socket */
+    while (server->states.state == APE_SOCKET_ST_ONLINE
+           && (rlen = recvfrom(server->s.fd, buff, MAX_PACKET_SIZE_UDP, 0,
+                               (struct sockaddr *)&address, &address_len))
+                  >= 0) {
 
         buff[rlen] = '\0';
 
@@ -1786,6 +1841,15 @@ int ape_socket_read(ape_socket *socket)
         if (io_error) {
             APE_ERROR("libapenetwork", "[Socket] Socket %d disconnected because of IO error\n",
                     socket->s.fd);
+        }
+        if (!io_error && APE_SOCKET_ISSECURE(socket)) {
+            /*
+                The server said it was done : so do we. OpenSSL forgets the
+                session of a connection that ended without it, and the next
+                one to this server would make a whole handshake
+                (ape_ssl_session_new()).
+            */
+            ape_ssl_shutdown(socket->SSL.ssl);
         }
         ape_socket_destroy(socket);
 

@@ -13,7 +13,6 @@
 typedef struct _ape_global ape_global;
 typedef int (*APE_timer_callback_t)(void *arg);
 typedef struct _ape_timer_t ape_timer_t;
-typedef struct _ape_timer_async_t ape_timer_async_t;
 
 enum { APE_TIMER_IS_PROTECTED = 1 << 0, APE_TIMER_IS_CLEARED = 1 << 1 };
 
@@ -27,8 +26,6 @@ typedef struct _ape_timers {
     ape_timer_t *pending;
     /* ape_timers_process() is executing the timers */
     int processing;
-
-    ape_timer_async_t *head_async;
 
     uint64_t last_identifier;
     int run_in_low_resolution;
@@ -57,18 +54,10 @@ void APE_timer_setclearfunc(ape_timer_t *timer, APE_timer_callback_t cb);
 
 void *APE_timer_getarg(ape_timer_t *timer);
 
-ape_timer_async_t *APE_async(ape_global *ape_ctx, APE_timer_callback_t cb,
-                             void *arg);
-void APE_async_setclearfunc(ape_timer_async_t *async, APE_timer_callback_t cb);
-void APE_async_destroy(ape_global *ape_ctx, ape_timer_async_t *async);
-
-/*
-    Execute the timers that are due, and return the time to wait before the
-    next one : in milliseconds (at least 1), or in nanoseconds (0 if it's
-    already late).
-*/
-int ape_timers_process(ape_global *ape_ctx);
-int64_t ape_timers_process_ns(ape_global *ape_ctx);
+/* Execute the timers that are due */
+void ape_timers_process(ape_global *ape_ctx);
+/* The time to wait before the next one, in nanoseconds : 0 if it's already late */
+int64_t ape_timers_next_ns(ape_global *ape_ctx);
 void ape_timer_stats_print(ape_timer_t *timer);
 void ape_timers_stats_print(ape_global *ape_ctx);
 

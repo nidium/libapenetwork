@@ -29,7 +29,11 @@ enum {
     WS_CTRL_FRAME_PONG  = 0xA
 };
 
-static void ape_ws_send_frame(websocket_state *state, int opcode);
+/* The most a control frame can have (RFC 6455, 5.5) */
+#define WS_CTRL_MAX_PAYLOAD 125
+
+static void ape_ws_send_frame(websocket_state *state, int opcode,
+                              const unsigned char *payload, size_t len);
 
 static uint32_t ape_random32(ape_global *ape)
 {
@@ -158,15 +162,12 @@ void ape_ws_write(websocket_state *state, unsigned char *data, size_t len,
 
         payload_length = 4;
 
-    } else if (len <= 0xFFFFFFFF) {
-        unsigned int s  = htonl(len);
+    } else {
         payload_head[1] = 127;
-        payload_head[2] = 0;
-        payload_head[3] = 0;
-        payload_head[4] = 0;
-        payload_head[5] = 0;
 
-        memcpy(&payload_head[6], &s, 4);
+        for (int i = 0; i < 8; i++) {
+            payload_head[2 + i] = (unsigned char)((uint64_t)len >> (56 - i * 8));
+        }
 
         payload_length = 10;
     }
@@ -192,9 +193,22 @@ void ape_ws_write(websocket_state *state, unsigned char *data, size_t len,
     APE_socket_uncork(socket_client);
 }
 
+static void ape_ws_close_with(websocket_state *state,
+                              const unsigned char *payload, size_t len);
+
 void ape_ws_close(websocket_state *state)
 {
-    ape_ws_send_frame(state, WS_CTRL_FRAME_CLOSE);
+    ape_ws_close_with(state, NULL, 0);
+}
+
+static void ape_ws_close_with(websocket_state *state,
+                              const unsigned char *payload, size_t len)
+{
+    if (state->socket == NULL) {
+        return;
+    }
+
+    ape_ws_send_frame(state, WS_CTRL_FRAME_CLOSE, payload, len);
 
     /*
         We delay the shutdown to avoid an
@@ -209,41 +223,40 @@ void ape_ws_close(websocket_state *state)
 
 void ape_ws_ping(websocket_state *state)
 {
-    ape_ws_send_frame(state, WS_CTRL_FRAME_PING);
+    ape_ws_send_frame(state, WS_CTRL_FRAME_PING, NULL, 0);
 }
 
-void ape_ws_pong(websocket_state *state)
+/* A control frame, with at most WS_CTRL_MAX_PAYLOAD bytes */
+static void ape_ws_send_frame(websocket_state *state, int opcode,
+                              const unsigned char *payload, size_t len)
 {
-    ape_ws_send_frame(state, WS_CTRL_FRAME_PONG);
-}
-
-static void ape_ws_send_frame(websocket_state *state, int opcode)
-{
-    if (state->close_sent) {
+    /* No socket : the connection isn't made yet, or is gone */
+    if (state->close_sent || state->socket == NULL) {
         return;
     }
 
     /* 0x80 == FIN frame (no continuation frame) */
-    unsigned char payload_head[2] = { 0x80 | opcode, 0x00 };
-
-    if (state->is_client) {
-        payload_head[1] |= 0x80;
-    }
+    unsigned char frame[2 + 4 + WS_CTRL_MAX_PAYLOAD] = { 0x80 | opcode, len };
+    size_t pos = 2;
 
     if (opcode == WS_CTRL_FRAME_CLOSE) {
         state->close_sent = 1;
     }
 
-    APE_socket_cork(state->socket);
-    APE_socket_write(state->socket, (void *)payload_head, 2, APE_DATA_COPY);
-
     if (state->is_client /* Masking */) {
         uint32_t cipherKey = ape_random32(state->socket->ape);
 
-        APE_socket_write(state->socket, &cipherKey, sizeof(uint32_t),
-                         APE_DATA_COPY);
+        frame[1] |= 0x80;
+        memcpy(frame + pos, &cipherKey, sizeof(cipherKey));
+        pos += sizeof(cipherKey);
     }
-    APE_socket_uncork(state->socket);
+
+    for (size_t i = 0; i < len; i++) {
+        frame[pos + i] = state->is_client ? payload[i] ^ frame[2 + i % 4]
+                                          : payload[i];
+    }
+
+    APE_socket_write(state->socket, frame, pos + len, APE_DATA_COPY);
 }
 
 static void ape_ws_reset_frame_state(websocket_state *websocket)
@@ -338,6 +351,11 @@ static int ape_ws_length_done(websocket_state *websocket)
         return ape_ws_refuse_frame(websocket);
     }
 
+    if ((websocket->frame_payload.start & 0x08)
+        && websocket->frame_payload.extended_length > WS_CTRL_MAX_PAYLOAD) {
+        return ape_ws_refuse_frame(websocket);
+    }
+
     /* A message in several frames has the limit of one in a frame */
     if ((websocket->frame_payload.start & 0x0F) == WS_FRAME_CONTINUATION
         && websocket->frame_payload.extended_length
@@ -363,15 +381,25 @@ static int ape_ws_process_end_message(websocket_state *websocket)
 {
     unsigned char opcode = websocket->frame_payload.start & 0x0F;
     int fin              = websocket->frame_payload.start & 0x80;
-    int retval           = 1;
 
     switch (opcode) {
         case WS_CTRL_FRAME_CLOSE:
-            ape_ws_close(websocket);
-            retval = 0; /* Don't process anything more */
-            break;
+            if (websocket->close_sent) {
+                /* The answer to ours : both ends are done */
+                APE_socket_shutdown(websocket->socket);
+            } else {
+                /* Answered with the code it has, if any */
+                ape_ws_close_with(websocket, websocket->data,
+                                  websocket->data_inkey >= 2 ? 2 : 0);
+            }
+            ape_ws_reset_frame_state(websocket);
+            /* Don't process anything more */
+            websocket->step = WS_STEP_END;
+            return 0;
         case WS_CTRL_FRAME_PING:
-            ape_ws_pong(websocket);
+            /* The payload tells the other end which ping this answers */
+            ape_ws_send_frame(websocket, WS_CTRL_FRAME_PONG, websocket->data,
+                              websocket->data_inkey);
             break;
         case WS_CTRL_FRAME_PONG:
             break;
@@ -422,7 +450,7 @@ static int ape_ws_process_end_message(websocket_state *websocket)
 
     ape_ws_reset_frame_state(websocket);
 
-    return retval;
+    return 1;
 }
 
 void ape_ws_process_frame(websocket_state *websocket, const char *buf,

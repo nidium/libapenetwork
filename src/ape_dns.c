@@ -73,7 +73,7 @@ static void dns_unlink(ape_dns_state *state)
 static void dns_connection_close(ape_global *ape, int status, int notify)
 {
     struct _ape_dns *dns = ape->dns;
-    ape_dns_state *state, *next;
+    ape_dns_state *state;
 
     if (dns->connection == NULL) {
         return;
@@ -84,14 +84,27 @@ static void dns_connection_close(ape_global *ape, int status, int notify)
     DNSServiceRefDeallocate(dns->connection);
     dns->connection = NULL;
 
-    state        = dns->pending;
-    dns->pending = NULL;
-
-    for (; state != NULL; state = next) {
-        next         = state->next;
+    for (state = dns->pending; state != NULL; state = state->next) {
         state->query = NULL;
-        state->done  = 1;
-        if (notify && !state->invalidate) {
+    }
+
+    /*
+        One at a time, from the list : a callback can cancel another of these
+        queries (ape_dns_invalidate(), which frees it), or make a new one,
+        which has the new connection.
+    */
+    for (;;) {
+        for (state = dns->pending; state != NULL && state->query != NULL;
+             state = state->next) {
+        }
+
+        if (state == NULL) {
+            break;
+        }
+
+        dns_unlink(state);
+        state->done = 1;
+        if (notify) {
             state->callback(NULL, state->arg, status);
         }
         free(state);
@@ -768,7 +781,6 @@ int ape_dns_init(ape_global *ape)
 void ape_dns_destroy(ape_global *ape)
 {
     struct _ape_dns *dns = ape->dns;
-    size_t i;
 
     if (dns == NULL) {
         return;
@@ -776,14 +788,9 @@ void ape_dns_destroy(ape_global *ape)
 
     ares_cancel(dns->channel);
 
-    for (i = 0; i < dns->sockets.size; i++) {
-        if (dns->sockets.list[i].s.fd) {
-            events_del(&dns->sockets.list[i].s, ape);
-        }
-    }
-
-    free(dns->sockets.list);
+    /* Closes its sockets, and tells so : they're in the list until then */
     ares_destroy(dns->channel);
+    free(dns->sockets.list);
     ares_library_cleanup();
 
     free(dns);

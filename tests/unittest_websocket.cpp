@@ -300,3 +300,104 @@ TEST(Websocket, BigFrameCostsWhatCame)
     EXPECT_TRUE(wss.data == NULL);
     EXPECT_EQ(wss.data_size, 0u);
 }
+
+#ifndef _WIN32
+#include <ape_netlib.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+// A state whose socket is one end of a pair : what it sends is read from the other
+struct ws_pair {
+    ape_global *ape;
+    websocket_state wss;
+    int fds[2];
+
+    explicit ws_pair(int isclient) : ape(APE_init())
+    {
+        EXPECT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+        ape_ws_init(&wss, isclient);
+        wss.on_frame             = ws_on_frame;
+        wss.socket               = APE_socket_new(APE_SOCKET_PT_UNIX, fds[0], ape);
+        wss.socket->states.state = APE_SOCKET_ST_ONLINE;
+        wss.socket->states.type  = APE_SOCKET_TP_CLIENT;
+    }
+
+    ~ws_pair()
+    {
+        ape_ws_release(&wss);
+        ape_socket_destroy(wss.socket);
+        close(fds[1]);
+        APE_destroy(ape);
+    }
+
+    void receive(const std::string &data)
+    {
+        ape_ws_process_frame(&wss, data.data(), data.size());
+    }
+
+    std::string sent()
+    {
+        char data[512];
+        ssize_t len = recv(fds[1], data, sizeof(data), MSG_DONTWAIT);
+
+        return std::string(data, len > 0 ? len : 0);
+    }
+};
+
+// The answer has what the ping had (RFC 6455, 5.5.3)
+TEST(Websocket, PongHasThePayloadOfThePing)
+{
+    {
+        ws_pair server(0);
+
+        server.receive(std::string("\x89\x02hi", 4));
+        EXPECT_EQ(server.sent(), std::string("\x8a\x02hi", 4));
+
+        server.receive(std::string("\x89\x00", 2));
+        EXPECT_EQ(server.sent(), std::string("\x8a\x00", 2));
+    }
+
+    // Masked by a client
+    ws_pair client(1);
+    client.receive(std::string("\x89\x02hi", 4));
+    std::string pong = client.sent();
+
+    ASSERT_EQ(pong.size(), 8u);
+    EXPECT_EQ(pong.substr(0, 2), "\x8a\x82");
+    EXPECT_EQ(pong[6] ^ pong[2], 'h');
+    EXPECT_EQ(pong[7] ^ pong[3], 'i');
+}
+
+TEST(Websocket, Close)
+{
+    // Answered with its code, and nothing is read after it
+    {
+        ws_pair closed(0);
+
+        ws_frames = 0;
+        closed.receive(std::string("\x88\x04\x03\xe8ok\x81\x01x", 9));
+        EXPECT_EQ(closed.sent(), std::string("\x88\x02\x03\xe8", 4));
+        EXPECT_EQ(ws_frames, 0);
+        EXPECT_EQ(closed.wss.step, WS_STEP_END);
+        EXPECT_EQ(closed.wss.socket->states.state, APE_SOCKET_ST_ONLINE);
+    }
+
+    // The answer to ours ends the connection at once
+    ws_pair closing(0);
+    ape_ws_close(&closing.wss);
+    EXPECT_EQ(closing.sent(), std::string("\x88\x00", 2));
+    closing.receive(std::string("\x88\x00", 2));
+    EXPECT_EQ(closing.wss.socket->states.state, APE_SOCKET_ST_SHUTDOWN);
+}
+#endif
+
+// Asked before the connection is made
+TEST(Websocket, NoSocketYet)
+{
+    websocket_state wss;
+
+    ape_ws_init(&wss, 1);
+    ape_ws_ping(&wss);
+    ape_ws_close(&wss);
+    EXPECT_EQ(wss.close_sent, 0);
+}

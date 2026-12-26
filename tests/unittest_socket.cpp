@@ -84,6 +84,7 @@ TEST(Socket, Simple)
 
 
 #include <chrono>
+#include <thread>
 #include <string>
 #include <vector>
 #ifndef _WIN32
@@ -597,3 +598,155 @@ TEST(Socket, DataBeforeAccept)
 #endif
     APE_destroy(ape);
 }
+
+#ifdef _WIN32
+#define raw_close(fd) closesocket(fd)
+#else
+#include <filesystem>
+#include <unistd.h>
+#define raw_close(fd) close(fd)
+#endif
+
+// A socket of the system bound to 127.0.0.1, that the loop doesn't know
+static auto raw_socket(int type, uint16_t port)
+{
+    auto fd = socket(AF_INET, type, 0);
+    struct sockaddr_in addr;
+    int one = 1;
+
+#ifndef _WIN32
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#endif
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_port        = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    EXPECT_EQ(bind(fd, (struct sockaddr *)&addr, sizeof(addr)), 0);
+
+    if (type == SOCK_STREAM) {
+        EXPECT_EQ(listen(fd, 5), 0);
+    }
+
+    return fd;
+}
+
+// The server speaks first, before the loop knows that the connection is made
+TEST(Socket, ServerThatSpeaksFirst)
+{
+    ape_global *ape = APE_init();
+    std::string received;
+    auto server = raw_socket(SOCK_STREAM, 47346);
+
+    ape_socket *client        = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
+    client->callbacks.on_read = early_read;
+    client->callbacks.arg     = &received;
+    ASSERT_NE(APE_socket_connect(client, 47346, "127.0.0.1", 0), -1);
+
+    auto accepted = accept(server, NULL, NULL);
+    ASSERT_EQ(send(accepted, "hello", 5, 0), 5);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    APE_timer_create(ape, 1000, cork_stop, NULL);
+    ape_running = 1;
+    APE_loop_run(ape);
+
+    EXPECT_EQ(received, "hello");
+
+    raw_close(accepted);
+    raw_close(server);
+    APE_destroy(ape);
+}
+
+// A local port that is taken : an error, and not a connection that never ends
+TEST(Socket, LocalPortTaken)
+{
+    ape_global *ape = APE_init();
+    int state       = 0;
+    auto server     = raw_socket(SOCK_STREAM, 47347);
+
+    ape_socket *client              = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
+    client->callbacks.on_disconnect = refused_closed;
+    client->callbacks.arg           = &state;
+    EXPECT_EQ(APE_socket_connect(client, 47347, "127.0.0.1", 47347), -1);
+    EXPECT_EQ(state, 2);
+
+    raw_close(server);
+    APE_destroy(ape);
+}
+
+static void udp_connected(ape_socket *s, ape_global *ape, void *arg)
+{
+    APE_socket_cork(s);
+    APE_socket_write(s, (void *)"first", 5, APE_DATA_STATIC);
+    APE_socket_write(s, (void *)"second", 6, APE_DATA_STATIC);
+    APE_socket_uncork(s);
+    APE_loop_stop();
+}
+
+// What is gathered for a stream stays apart for datagrams
+TEST(Socket, CorkedDatagrams)
+{
+    ape_global *ape = APE_init();
+    auto receiver   = raw_socket(SOCK_DGRAM, 47348);
+    char data[64];
+
+    ape_socket *client             = APE_socket_new(APE_SOCKET_PT_UDP, 0, ape);
+    client->callbacks.on_connected = udp_connected;
+    ASSERT_NE(APE_socket_connect(client, 47348, "127.0.0.1", 0), -1);
+
+    APE_timer_create(ape, 1000, cork_stop, NULL);
+    ape_running = 1;
+    APE_loop_run(ape);
+
+    ASSERT_EQ(recv(receiver, data, sizeof(data), 0), 5);
+    ASSERT_EQ(recv(receiver, data, sizeof(data), 0), 6);
+
+    raw_close(receiver);
+    APE_destroy(ape);
+}
+
+#ifndef _WIN32
+// The path is longer than what fits in the address of an IP socket
+TEST(Socket, UnixSocket)
+{
+    ape_global *ape  = APE_init();
+    std::string path = (std::filesystem::temp_directory_path() / "nidium-a-long-name.sock").string();
+    std::string received;
+    struct sockaddr_un addr;
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    ASSERT_LT(path.size(), sizeof(addr.sun_path));
+    strcpy(addr.sun_path, path.c_str());
+    unlink(path.c_str());
+
+    int server = socket(AF_UNIX, SOCK_STREAM, 0);
+    ASSERT_EQ(bind(server, (struct sockaddr *)&addr, sizeof(addr)), 0);
+    ASSERT_EQ(listen(server, 1), 0);
+
+    ape_socket *client        = APE_socket_new(APE_SOCKET_PT_UNIX, 0, ape);
+    client->callbacks.on_read = early_read;
+    client->callbacks.arg     = &received;
+    // No port
+    ASSERT_NE(APE_socket_connect(client, 0, path.c_str(), 0), -1);
+
+    int accepted = accept(server, NULL, NULL);
+    ASSERT_EQ(send(accepted, "unix", 4, 0), 4);
+
+    APE_timer_create(ape, 1000, cork_stop, NULL);
+    ape_running = 1;
+    APE_loop_run(ape);
+
+    EXPECT_EQ(received, "unix");
+
+    close(accepted);
+    close(server);
+
+    // One that doesn't fit is refused, not cut
+    client = APE_socket_new(APE_SOCKET_PT_UNIX, 0, ape);
+    EXPECT_EQ(APE_socket_connect(client, 0, std::string(200, 'a').c_str(), 0), -1);
+
+    unlink(path.c_str());
+    APE_destroy(ape);
+}
+#endif
