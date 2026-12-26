@@ -627,6 +627,7 @@ TEST(Socket, ServerThatSpeaksFirst)
     APE_destroy(ape);
 }
 
+#ifndef _WIN32 /* Where it can be taken on all the addresses when it's only taken on one */
 // A local port that is taken : an error, and not a connection that never ends
 TEST(Socket, LocalPortTaken)
 {
@@ -643,6 +644,7 @@ TEST(Socket, LocalPortTaken)
     raw_close(server);
     APE_destroy(ape);
 }
+#endif
 
 static void udp_connected(ape_socket *s, ape_global *ape, void *arg)
 {
