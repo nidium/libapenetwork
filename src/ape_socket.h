@@ -123,6 +123,8 @@ struct _ape_socket
     ape_global *ape;
 
     ape_timer_t *delay_timer;
+    /* Goes on reading what one turn left, see ape_socket_read() */
+    ape_timer_t *read_timer;
 
     struct _ape_dns_cb_argv *dns_state;
 

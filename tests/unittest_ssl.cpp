@@ -38,6 +38,7 @@ TEST(SSL, Simple)
 #include <filesystem>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <ape_netlib.h>
 #include <openssl/pem.h>
@@ -137,7 +138,33 @@ public:
         }
     }
 
-    int resumed = 0;
+    /* Says "hello" to one client, then takes what it sends until it closes */
+    void receive()
+    {
+        int fd   = (int)accept(m_Listen, NULL, NULL);
+        SSL *ssl = SSL_new(m_Ctx);
+        std::vector<uint8_t> data(65536);
+        int len;
+
+        SSL_set_fd(ssl, fd);
+        if (SSL_accept(ssl) == 1) {
+            SSL_write(ssl, "hello", 5);
+            /* The client finds its socket full */
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            while ((len = SSL_read(ssl, data.data(), (int)data.size())) > 0) {
+                for (int i = 0; i < len; i++) {
+                    ordered = ordered && data[i] == (uint8_t)((received + i) % 251);
+                }
+                received += len;
+            }
+        }
+        SSL_free(ssl);
+        raw_close(fd);
+    }
+
+    int resumed     = 0;
+    size_t received = 0;
+    bool ordered    = true;
 
 private:
     void extension(int nid, const char *value)
@@ -267,4 +294,56 @@ TEST(SSL, ResumedWhenTheClientCloses)
 {
     tls_run(47353, TLS1_2_VERSION, false);
     tls_run(47354, TLS1_3_VERSION, false);
+}
+
+static const size_t tls_upload_size = 16 * 1024 * 1024;
+
+static void tls_upload(ape_socket *s, const uint8_t *data, size_t len,
+                       ape_global *ape, void *arg)
+{
+    std::vector<uint8_t> chunk(65536);
+    size_t sent = 0;
+
+    while (sent < tls_upload_size) {
+        for (size_t i = 0; i < chunk.size(); i++) {
+            chunk[i] = (uint8_t)((sent + i) % 251);
+        }
+        APE_socket_write(s, chunk.data(), chunk.size(), APE_DATA_COPY);
+        sent += chunk.size();
+    }
+
+    APE_socket_shutdown(s);
+}
+
+// More than the socket takes : the rest leaves as it has room again
+TEST(SSL, Upload)
+{
+    tls_server server(47357, TLS1_3_VERSION);
+    struct tls_test t;
+
+    t.ape  = APE_init();
+    t.port = 47357;
+    t.left = 1;
+
+    std::thread thread([&] { server.receive(); });
+
+    ape_socket *s              = APE_socket_new(APE_SOCKET_PT_SSL, 0, t.ape);
+    s->callbacks.on_read       = tls_upload;
+    s->callbacks.on_disconnect = tls_closed;
+    s->callbacks.arg           = &t;
+    ASSERT_NE(APE_socket_connect(s, t.port, "localhost", 0), -1);
+
+    APE_timer_create(t.ape, 5000, tls_timeout, &t);
+    ape_running = 1;
+    APE_loop_run(t.ape);
+    /* Closes what is left, or the thread would wait for it */
+    APE_timers_destroy_all(t.ape);
+
+    EXPECT_EQ(t.error, "");
+    thread.join();
+
+    EXPECT_EQ(server.received, tls_upload_size);
+    EXPECT_TRUE(server.ordered);
+
+    APE_destroy(t.ape);
 }

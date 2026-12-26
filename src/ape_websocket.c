@@ -546,23 +546,24 @@ void ape_ws_process_frame(websocket_state *websocket, const char *buf,
                     }
                 }
                 break;
-            case WS_STEP_DATA:
+            case WS_STEP_DATA: {
+                /* All that is there of the payload */
+                size_t left = websocket->frame_payload.extended_length;
+                size_t run  = ape_min(len - pos, left);
+                size_t have = websocket->data_inkey;
+                unsigned char *out;
+
                 /*
-                    Room for this byte and the final 0. The buffer grows as
-                    the payload comes, up to the length announced : until
-                    2026-12-20 it was allocated whole at the first byte, so a
-                    peer that announced 64 MB and sent one made us take them
+                    Room for it and the final 0. The buffer grows as the
+                    payload comes, up to the length announced : a peer that
+                    announces 64 MB and sends one byte doesn't make us take
+                    them
                 */
-                if (websocket->data_inkey + 2 > websocket->data_size) {
-                    size_t total = websocket->data_inkey
-                                   + websocket->frame_payload.extended_length + 1;
-                    size_t size  = websocket->data_size ? websocket->data_size * 2 : 4096;
+                if (have + run + 1 > websocket->data_size) {
+                    size_t size = ape_max(websocket->data_size * 2, 4096);
                     unsigned char *grown;
 
-                    if (size > total) {
-                        size = total;
-                    }
-
+                    size  = ape_min(ape_max(size, have + run + 1), have + left + 1);
                     grown = (unsigned char *)realloc(websocket->data, size);
 
                     if (grown == NULL) {
@@ -574,15 +575,31 @@ void ape_ws_process_frame(websocket_state *websocket, const char *buf,
                     websocket->data_size = size;
                 }
 
-                websocket->data[websocket->data_inkey]
-                    = websocket->mask
-                          ? *pData
-                                ^ websocket->key.val[websocket->data_inkey % 4]
-                          : *pData;
+                out = websocket->data + have;
 
-                websocket->data_inkey++;
+                if (websocket->mask) {
+                    /* From where the payload is in the key */
+                    unsigned char key[4];
+                    size_t i;
 
-                if (--websocket->frame_payload.extended_length == 0) {
+                    for (i = 0; i < 4; i++) {
+                        key[i] = websocket->key.val[(have + i) % 4];
+                    }
+                    for (i = 0; i < run; i++) {
+                        out[i] = pData[i] ^ key[i % 4];
+                    }
+                } else {
+                    memcpy(out, pData, run);
+                }
+
+                websocket->data_inkey += run;
+                websocket->frame_payload.extended_length -= run;
+
+                /* The loop counts the last one */
+                pos += run - 1;
+                pData += run - 1;
+
+                if (websocket->frame_payload.extended_length == 0) {
                     websocket->data[websocket->data_inkey] = '\0';
 
                     if (!ape_ws_process_end_message(websocket)) {
@@ -592,6 +609,7 @@ void ape_ws_process_frame(websocket_state *websocket, const char *buf,
                     websocket->frame_pos = -1;
                 }
                 break;
+            }
             default:
                 break;
         }

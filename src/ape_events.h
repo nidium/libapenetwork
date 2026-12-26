@@ -56,6 +56,8 @@ struct _fdevent {
     int (*add)(struct _fdevent *ev, ape_event_descriptor *evd, int bitadd);
     int (*mod)(struct _fdevent *ev, ape_event_descriptor *evd, int bitadd);
     int (*del)(struct _fdevent *ev, ape_event_descriptor *evd);
+    /* See events_want_write() (optional) */
+    void (*want_write)(struct _fdevent *ev, ape_event_descriptor *evd);
     /* The timeout is in nanoseconds */
     int (*poll)(struct _fdevent *ev, int64_t timeout_ns);
     int (*revent)(struct _fdevent *ev, int idx);
@@ -101,6 +103,11 @@ extern "C" {
 int events_init(ape_global *ape);
 int events_add(ape_event_descriptor *evd, int bitadd, ape_global *ape);
 int events_mod(ape_event_descriptor *evd, int bitadd, ape_global *ape);
+/*
+    A socket took less than what it was given : tell when it can take more.
+    The handlers that do it anyway have nothing to do.
+*/
+void events_want_write(ape_event_descriptor *evd, ape_global *ape);
 /* Before its descriptor is closed */
 int events_del(ape_event_descriptor *evd, ape_global *ape);
 ape_event_descriptor *events_get_current_evd(struct _fdevent *ev, int i);

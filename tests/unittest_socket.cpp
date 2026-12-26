@@ -52,6 +52,7 @@ TEST(Socket, Simple)
 }
 
 
+#include <algorithm>
 #include <chrono>
 #include <thread>
 #include <string>
@@ -719,3 +720,144 @@ TEST(Socket, UnixSocket)
     APE_destroy(ape);
 }
 #endif
+
+struct turns_test {
+    int turns;
+    int writes;
+    ape_socket *socket;
+};
+
+static void turns_begin(ape_global *ape, void *arg)
+{
+    ((struct turns_test *)arg)->turns++;
+}
+
+static void turns_connected(ape_socket *s, ape_global *ape, void *arg)
+{
+    ((struct turns_test *)arg)->socket = s;
+}
+
+static int turns_write(void *arg)
+{
+    struct turns_test *t = (struct turns_test *)arg;
+
+    if (t->socket) {
+        APE_socket_write(t->socket, (void *)"0123456789", 10, APE_DATA_STATIC);
+        t->writes++;
+    }
+    if (t->writes == 50) {
+        APE_loop_stop();
+        return 0;
+    }
+
+    return 2;
+}
+
+// A write that the system took whole wakes the loop up for nothing (it did with kqueue)
+TEST(Socket, WritesDontWakeTheLoop)
+{
+    ape_global *ape     = APE_init();
+    struct turns_test t = { 0, 0, NULL };
+    auto server         = raw_socket(SOCK_STREAM, 47355);
+
+    ape_socket *client             = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
+    client->callbacks.on_connected = turns_connected;
+    client->callbacks.arg          = &t;
+    ASSERT_NE(APE_socket_connect(client, 47355, "127.0.0.1", 0), -1);
+
+    ape->turn.begin = turns_begin;
+    ape->turn.arg   = &t;
+    APE_timer_create(ape, 2, turns_write, &t);
+    ape_running = 1;
+    APE_loop_run(ape);
+
+    EXPECT_EQ(t.writes, 50);
+    EXPECT_LT(t.turns, 75);
+
+    raw_close(server);
+    APE_destroy(ape);
+}
+
+struct flood_test {
+    size_t received;
+    size_t biggest;
+    size_t in_turn;
+    size_t most_in_turn;
+    bool ordered;
+};
+
+static void flood_turn(ape_global *ape, void *arg)
+{
+    ((struct flood_test *)arg)->in_turn = 0;
+}
+
+static void flood_read(ape_socket *s, const uint8_t *data, size_t len,
+                       ape_global *ape, void *arg)
+{
+    struct flood_test *t = (struct flood_test *)arg;
+
+    for (size_t i = 0; i < len; i++) {
+        t->ordered = t->ordered && data[i] == (uint8_t)((t->received + i) % 251);
+    }
+    t->received += len;
+    t->in_turn += len;
+    t->biggest      = std::max(t->biggest, len);
+    t->most_in_turn = std::max(t->most_in_turn, t->in_turn);
+}
+
+static void flood_closed(ape_socket *s, ape_global *ape, void *arg)
+{
+    APE_loop_stop();
+}
+
+// A peer that sends faster than it's read : by pieces, a turn at a time, and all of it
+TEST(Socket, ReadByPieces)
+{
+    const size_t total  = 40 * 1024 * 1024 + 7;
+    ape_global *ape     = APE_init();
+    struct flood_test t = { 0, 0, 0, 0, true };
+    auto server         = raw_socket(SOCK_STREAM, 47356);
+
+    ape_socket *client              = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
+    client->callbacks.on_read       = flood_read;
+    client->callbacks.on_disconnect = flood_closed;
+    client->callbacks.arg           = &t;
+    ASSERT_NE(APE_socket_connect(client, 47356, "127.0.0.1", 0), -1);
+
+    std::thread sender([&] {
+        auto fd = accept(server, NULL, NULL);
+        std::vector<char> data(251 * 4096);
+        size_t sent = 0;
+
+        for (size_t i = 0; i < data.size(); i++) {
+            data[i] = (char)(i % 251);
+        }
+        while (sent < total) {
+            size_t from = sent % 251;
+            auto n = send(fd, data.data() + from,
+                          (int)std::min(data.size() - from, total - sent), 0);
+            if (n <= 0) {
+                break;
+            }
+            sent += n;
+        }
+        raw_close(fd);
+    });
+
+    ape->turn.begin = flood_turn;
+    ape->turn.arg   = &t;
+    APE_timer_create(ape, 10000, cork_stop, NULL);
+    ape_running = 1;
+    APE_loop_run(ape);
+
+    sender.join();
+
+    EXPECT_EQ(t.received, total);
+    EXPECT_TRUE(t.ordered);
+    EXPECT_LE(t.biggest, 512u * 1024);
+    // An event and the timer that goes on can be in the same turn
+    EXPECT_LE(t.most_in_turn, 3u * 1024 * 1024);
+
+    raw_close(server);
+    APE_destroy(ape);
+}

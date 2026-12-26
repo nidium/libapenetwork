@@ -157,8 +157,6 @@ ape_socket *APE_socket_new(uint8_t pt, int from, ape_global *ape)
     ret->states.type  = APE_SOCKET_TP_UNKNOWN;
     ret->states.state = APE_SOCKET_ST_PENDING;
 
-    ret->delay_timer = NULL;
-
     ret->SSL.issecure   = (pt == APE_SOCKET_PT_SSL);
     ret->SSL.need_write = 0;
     ret->SSL.hostname   = NULL;
@@ -332,8 +330,7 @@ int APE_socket_listen(ape_socket *socket, uint16_t port, const char *local_ip,
     socket->states.state = APE_SOCKET_ST_ONLINE;
     socket->local_port   = port;
 
-    events_add((ape_event_descriptor *)socket, EVENT_READ | EVENT_WRITE,
-               socket->ape);
+    events_add((ape_event_descriptor *)socket, EVENT_READ, socket->ape);
 
     return 0;
 }
@@ -636,6 +633,9 @@ static int ape_socket_free(void *arg)
     if (socket->delay_timer) {
         APE_timer_destroy(socket->ape, socket->delay_timer);
     }
+    if (socket->read_timer) {
+        APE_timer_destroy(socket->ape, socket->read_timer);
+    }
 
     free(socket);
 
@@ -683,45 +683,61 @@ int ape_socket_destroy(ape_socket *socket)
 
 #define APE_SENDFILE_CHUNK_SIZE 65536
 
-#if (defined(__APPLE__) || defined(__FREEBSD__))
 /*
     The file from |*offset| to its end, or until the socket takes no more :
     0 once it's all sent, -1 otherwise (errno says why : EAGAIN to go on
-    later, from |*offset|).
-
-    The sendfile() of BSD says in its length what it sent, also when it
-    fails : until 2026-12-20 what was sent before an EAGAIN wasn't counted
-    and was sent again, and an EAGAIN before anything was sent was taken for
-    the end of the file.
+    later, from |*offset|). As much as the socket takes at each call : with
+    4096 bytes at a time it was 9 times slower.
 */
-static off_t ape_socket_sendfile_bsd(ape_socket *socket, int fd, off_t *offset)
+static int ape_socket_send_file(ape_socket *socket, int fd, off_t *offset)
 {
+#if defined(APE_NO_SENDFILE)
+    /* Not reached, see APE_sendfile() */
+    errno = ENOSYS;
+    return -1;
+#elif (defined(__APPLE__) || defined(__FREEBSD__))
     for (;;) {
-        off_t sent = 4096;
+        /* 0 : to the end of the file */
+        off_t sent = 0;
         int ret    = sendfile(fd, socket->s.fd, *offset, &sent, NULL, 0);
 
+        /* What it sent is said also when it fails */
         *offset += sent;
 
         if (ret == 0) {
-            if (sent == 0) {
-                /* The end of the file */
-                return 0;
-            }
-            continue;
+            return 0;
         }
-
         if (errno != EINTR) {
             return -1;
         }
     }
-}
+#else
+    for (;;) {
+        /* The most Linux sends in a call */
+        ssize_t sent = sendfile(socket->s.fd, fd, offset, 0x7ffff000);
+
+        if (sent == 0) {
+            return 0;
+        }
+        if (sent == -1 && errno != EINTR) {
+            return -1;
+        }
+    }
 #endif
+}
+
+/* The system has no room for more of what is written : what follows waits */
+static void ape_socket_full(ape_socket *socket)
+{
+    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+    events_want_write(&socket->s, socket->ape);
+}
 
 int APE_sendfile(ape_socket *socket, const char *file)
 {
     int fd;
     ape_socket_jobs_t *job;
-    off_t offset_file = 0, nwrite = 0;
+    off_t offset_file = 0;
 
     if (socket->states.state != APE_SOCKET_ST_ONLINE) {
         return 0;
@@ -778,31 +794,19 @@ int APE_sendfile(ape_socket *socket, const char *file)
     if ((socket->states.flags & APE_SOCKET_WOULD_BLOCK)
         || (socket->jobs.head->flags & APE_SOCKET_JOB_ACTIVE)) {
 
-        socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
         job              = ape_socket_job_get_slot(socket, APE_SOCKET_JOB_SENDFILE);
         job->pool.ptr.fd = fd;
-        /* From its start, whatever the slot was used for (BSD gives the offset) */
+        /* From its start, whatever the slot was used for */
         job->offset = 0;
 
         return 1;
     }
-#if defined(APE_NO_SENDFILE)
-    /* Not reached */
-    nwrite = -1;
-    errno  = ENOSYS;
-#elif (defined(__APPLE__) || defined(__FREEBSD__))
-    nwrite = ape_socket_sendfile_bsd(socket, fd, &offset_file);
-#else
-    do {
-        nwrite = sendfile(socket->s.fd, fd, NULL, 4096);
-    } while (nwrite > 0);
-#endif
-    if (nwrite == -1 && errno == EAGAIN) {
-        socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+    if (ape_socket_send_file(socket, fd, &offset_file) == -1
+        && errno == EAGAIN) {
+        ape_socket_full(socket);
         job              = ape_socket_job_get_slot(socket, APE_SOCKET_JOB_SENDFILE);
         job->pool.ptr.fd = fd;
-        /* BSD/OSX require offset */
-        job->offset = offset_file;
+        job->offset      = offset_file;
     } else {
         // APE_DEBUG("libapenetwork", "[Socket] File sent...\n");
         close(fd);
@@ -933,7 +937,12 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
                         TODO: check SSL_MODE_ENABLE_PARTIAL_WRITE for
                         more granulated buffer.
                     */
-                    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+                    if (err == SSL_ERROR_WANT_WRITE) {
+                        ape_socket_full(socket);
+                    } else {
+                        /* A read goes on with it, see ape_socket_read() */
+                        socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+                    }
 
                     ape_socket_queue_data(socket, data, len, 0, data_type);
                     return len;
@@ -948,7 +957,7 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
 
             if ((n = swrite(socket->s.fd, data + t_bytes, r_bytes)) < 0) {
                 if (SOCKERRNO == EAGAIN && r_bytes != 0) {
-                    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+                    ape_socket_full(socket);
                     ape_socket_queue_data(socket, data, len, t_bytes,
                                           data_type);
                     return r_bytes;
@@ -1060,7 +1069,11 @@ int ape_socket_do_jobs(ape_socket *socket)
                                 case SSL_ERROR_WANT_WRITE:
                                 case SSL_ERROR_WANT_READ:
                                     socket->SSL.need_write = 1;
-                                    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+                                    if (err == SSL_ERROR_WANT_WRITE) {
+                                        ape_socket_full(socket);
+                                    } else {
+                                        socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+                                    }
                                     return 0;
                                 default:
                                     APE_socket_shutdown_now(socket);
@@ -1094,7 +1107,7 @@ int ape_socket_do_jobs(ape_socket *socket)
                 rewrite:
                     if ((n = writev(socket->s.fd, chunks, i)) == -1) {
                         if (errno == EAGAIN) {
-                            socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+                            ape_socket_full(socket);
                             return 0;
                         } else if (errno == EINTR) {
                             goto rewrite;
@@ -1138,26 +1151,13 @@ int ape_socket_do_jobs(ape_socket *socket)
                 break;
             }
             case APE_SOCKET_JOB_SENDFILE: {
-                off_t nwrite = 4096;
-#if defined(APE_NO_SENDFILE)
-                /* Not reached : APE_sendfile() never makes such a job */
-                nwrite = -1;
-                errno  = ENOSYS;
-#elif (defined(__APPLE__) || defined(__FREEBSD__))
-                nwrite = ape_socket_sendfile_bsd(socket, job->pool.ptr.fd,
-                                                 &job->offset);
-#else
-                do {
-                    nwrite
-                        = sendfile(socket->s.fd, job->pool.ptr.fd, NULL, 4096);
-                } while (nwrite > 0);
-#endif
                 /* Job not finished */
-                if (nwrite == -1 && errno == EAGAIN) {
-                    socket->states.flags |= APE_SOCKET_WOULD_BLOCK;
+                if (ape_socket_send_file(socket, job->pool.ptr.fd, &job->offset)
+                        == -1
+                    && errno == EAGAIN) {
+                    ape_socket_full(socket);
                     return 0;
                 }
-/* Job finished */
                 close(job->pool.ptr.fd);
                 job->offset        = 0;
                 job->pool.ptr.data = NULL;
@@ -1433,35 +1433,32 @@ static int ape_shutdown(ape_socket *socket, int rw)
     return 1;
 }
 
-/* Consume socket buffer */
-int ape_socket_read(ape_socket *socket)
+/* What a read gives at once to |on_read|, about */
+#define APE_SOCKET_READ_PIECE (256 * 1024)
+/* What is read from a socket before the others (and the timers) have their turn */
+#define APE_SOCKET_READ_TURN_MAX (1024 * 1024)
+
+static int ape_socket_read_more(void *arg)
 {
-    ssize_t nread;
-    int io_error = 0;
+    ape_socket *socket = (ape_socket *)arg;
 
-    if (APE_SOCKET_ISSECURE(socket) && socket->SSL.need_write) {
-        /*
-            What it waited for was to be read (the handshake), not to be
-            writable : no event would say it is, where they are only told of
-            a change (Windows). Set again by the write that would block.
-        */
-        socket->SSL.need_write = 0;
-        socket->states.flags &= ~APE_SOCKET_WOULD_BLOCK;
+    socket->read_timer = NULL;
 
-        if (socket->states.state == APE_SOCKET_ST_ONLINE
-            && ape_socket_do_jobs(socket) == 1
-            && socket->callbacks.on_drain != NULL) {
-            socket->callbacks.on_drain(socket, socket->ape,
-                                       socket->callbacks.arg);
-        }
-    }
+    ape_socket_read(socket);
 
-    if (socket->states.state != APE_SOCKET_ST_ONLINE) {
+    return 0;
+}
 
-        return 0;
-    }
-    do {
-        /* TODO : avoid extra calling (avoid realloc) */
+/*
+    Fills |data_in| until there is a piece to give, or nothing left to read.
+    Returns 1 if there can be more, 0 for the end of the stream, -1 when
+    there is nothing for now, and -2 when the connection is lost.
+*/
+static int ape_socket_read_piece(ape_socket *socket)
+{
+    while (socket->data_in.used < APE_SOCKET_READ_PIECE) {
+        ssize_t nread;
+
         buffer_prepare(&socket->data_in, 2048);
 
         if (APE_SOCKET_ISSECURE(socket)) {
@@ -1472,82 +1469,137 @@ int ape_socket_read(ape_socket *socket)
                                  socket->data_in.size - socket->data_in.used);
 
             if (nread < 0) {
-                unsigned long err = SSL_get_error(socket->SSL.ssl->con, nread);
-
-                switch (err) {
+                switch (SSL_get_error(socket->SSL.ssl->con, nread)) {
                     case SSL_ERROR_ZERO_RETURN:
-                        nread = 0;
-                        break;
-                    case SSL_ERROR_WANT_WRITE:
-                        break;
-                    case SSL_ERROR_WANT_READ:
-                        break;
-                    default:
-                        APE_socket_shutdown_now(socket);
                         return 0;
+                    case SSL_ERROR_WANT_WRITE:
+                    case SSL_ERROR_WANT_READ:
+                        return -1;
+                    default:
+                        return -2;
                 }
             }
-            socket->data_in.used += ape_max(nread, 0);
         } else {
-
-        socket_reread:
             nread = sread(socket->s.fd,
                           socket->data_in.data + socket->data_in.used,
                           socket->data_in.size - socket->data_in.used);
 
             if (nread == -1) {
-                switch (SOCKERRNO) {
-                    case EINTR:
-                        goto socket_reread;
-                    case EAGAIN:
-                        break;
-                    case ETIMEDOUT:
-                    /* fall through */
-                    default:
-                        io_error = 1;
-                        break;
+                int err = SOCKERRNO;
+
+                if (err == EINTR) {
+                    continue;
                 }
+
+                return err == EAGAIN ? -1 : -2;
+            }
+        }
+
+        if (nread == 0) {
+            return 0;
+        }
+
+        socket->data_in.used += nread;
+    }
+
+    return 1;
+}
+
+/*
+    With TLS, a write can wait for something to be read (the handshake), and
+    not for the socket to be writable : no event would say it is. Set again
+    by the write that would still block.
+*/
+static void ape_socket_retry_write(ape_socket *socket)
+{
+    if (!socket->SSL.need_write
+        || socket->states.state != APE_SOCKET_ST_ONLINE) {
+        return;
+    }
+
+    socket->SSL.need_write = 0;
+    socket->states.flags &= ~APE_SOCKET_WOULD_BLOCK;
+
+    if (ape_socket_do_jobs(socket) == 1 && socket->callbacks.on_drain != NULL) {
+        socket->callbacks.on_drain(socket, socket->ape, socket->callbacks.arg);
+    }
+}
+
+/*
+    Gives what came to |on_read|, by pieces : all of it at once made a buffer
+    as big as what a fast peer sends while it's read, and the other sockets
+    waited for its end.
+*/
+int ape_socket_read(ape_socket *socket)
+{
+    size_t total = 0;
+    int more;
+
+    ape_socket_retry_write(socket);
+
+    if (socket->states.state != APE_SOCKET_ST_ONLINE) {
+        return 0;
+    }
+
+    do {
+        more = ape_socket_read_piece(socket);
+
+        if (socket->data_in.used != 0) {
+            size_t len = socket->data_in.used;
+
+            total += len;
+
+            if (socket->callbacks.on_read != NULL) {
+                socket->callbacks.on_read(socket, socket->data_in.data, len,
+                                          socket->ape, socket->callbacks.arg);
             }
 
-            socket->data_in.used += ape_max(nread, 0);
-
+            socket->data_in.used = 0;
         }
 
-    } while (nread > 0);
+        /* Closed by its callback */
+        if (socket->states.state != APE_SOCKET_ST_ONLINE) {
+            return 0;
+        }
+    } while (more == 1 && total < APE_SOCKET_READ_TURN_MAX);
 
-    if (socket->data_in.used != 0) {
-        if (socket->callbacks.on_read != NULL
-            && socket->states.state != APE_SOCKET_ST_SHUTDOWN) {
-
-            socket->callbacks.on_read(socket, socket->data_in.data,
-                                      socket->data_in.used, socket->ape,
-                                      socket->callbacks.arg);
+    if (more == 1) {
+        /* What is left was told already, and won't be again */
+        if (socket->read_timer == NULL) {
+            socket->read_timer = APE_timer_create(socket->ape, 0,
+                                                  ape_socket_read_more, socket);
         }
 
-        socket->data_in.used = 0;
+        return 0;
     }
 
-    if ((nread == 0 || io_error)
-        && socket->states.state != APE_SOCKET_ST_SHUTDOWN) {
-        if (io_error) {
-            APE_ERROR("libapenetwork", "[Socket] Socket %d disconnected because of IO error\n",
-                    socket->s.fd);
-        }
-        if (!io_error && APE_SOCKET_ISSECURE(socket)) {
-            /*
-                The server said it was done : so do we. OpenSSL forgets the
-                session of a connection that ended without it, and the next
-                one to this server would make a whole handshake
-                (ape_ssl_session_new()).
-            */
-            ape_ssl_shutdown(socket->SSL.ssl);
-        }
-        ape_socket_destroy(socket);
-
-        return -1;
+    if (more == -1) {
+        /* The handshake can have ended in this read */
+        ape_socket_retry_write(socket);
+        return 0;
     }
 
-    return socket->data_in.used;
+    if (more == -2) {
+        if (APE_SOCKET_ISSECURE(socket)) {
+            APE_socket_shutdown_now(socket);
+            return 0;
+        }
+
+        APE_ERROR("libapenetwork", "[Socket] Socket %d disconnected because of IO error\n",
+                  socket->s.fd);
+    } else if (APE_SOCKET_ISSECURE(socket)) {
+        /*
+            The server said it was done : so do we. OpenSSL forgets the
+            session of a connection that ended without it, and the next one
+            to this server would make a whole handshake
+            (ape_ssl_session_new()).
+        */
+        ape_ssl_shutdown(socket->SSL.ssl);
+    }
+
+    ape_socket_destroy(socket);
+
+    return -1;
 }
 
 

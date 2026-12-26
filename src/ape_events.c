@@ -43,6 +43,15 @@ int events_mod(ape_event_descriptor *evd, int bitadd, ape_global *ape)
     return ev->mod ? ev->mod(ev, evd, bitadd) : -1;
 }
 
+void events_want_write(ape_event_descriptor *evd, ape_global *ape)
+{
+    struct _fdevent *ev = &ape->events;
+
+    if (ev->want_write) {
+        ev->want_write(ev, evd);
+    }
+}
+
 int events_del(ape_event_descriptor *evd, ape_global *ape)
 {
     struct _fdevent *ev = &ape->events;
@@ -122,6 +131,7 @@ int events_init(ape_global *ape)
     ape->events.basemem = APE_DEFAULT_EVENTS_SIZE;
     ape->events.nfd     = 0;
 
+    ape->events.want_write      = NULL;
     ape->events.wakeup          = NULL;
     ape->events.wakeup_ack      = NULL;
     ape->events.cleanup         = NULL;
@@ -160,6 +170,7 @@ void events_destroy(struct _fdevent *ev)
     ev->add             = NULL;
     ev->mod             = NULL;
     ev->del             = NULL;
+    ev->want_write      = NULL;
     ev->poll            = NULL;
     ev->revent          = NULL;
     ev->setsize         = NULL;

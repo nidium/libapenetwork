@@ -401,3 +401,51 @@ TEST(Websocket, NoSocketYet)
     ape_ws_close(&wss);
     EXPECT_EQ(wss.close_sent, 0);
 }
+
+static std::string ws_payload;
+
+static void ws_keep(websocket_state *state, const unsigned char *data, ssize_t len, int binary)
+{
+    ws_payload.assign((const char *)data, len);
+}
+
+// The payload is copied by runs : wherever the pieces are cut, with a mask or not
+TEST(Websocket, CutAnywhere)
+{
+    std::string payload;
+
+    for (int i = 0; i < 300; i++) {
+        payload += (char)(i * 7);
+    }
+
+    for (int masked = 0; masked < 2; masked++) {
+        const char key[4] = { 0x11, 0x22, 0x33, 0x44 };
+        std::string frame("\x82\x7e\x01\x2c", 4);
+
+        if (masked) {
+            frame[1] = (char)0xfe;
+            frame.append(key, 4);
+        }
+        for (size_t i = 0; i < payload.size(); i++) {
+            frame += masked ? (char)(payload[i] ^ key[i % 4]) : payload[i];
+        }
+        // Another one, right behind
+        frame += frame;
+
+        for (size_t piece = 1; piece <= frame.size(); piece++) {
+            websocket_state wss;
+
+            ape_ws_init(&wss, !masked);
+            wss.on_frame = ws_keep;
+            ws_payload.clear();
+
+            for (size_t pos = 0; pos < frame.size(); pos += piece) {
+                std::string part = frame.substr(pos, piece);
+                ape_ws_process_frame(&wss, part.data(), part.size());
+            }
+
+            ASSERT_EQ(ws_payload, payload) << "masked " << masked << " by " << piece;
+            ape_ws_release(&wss);
+        }
+    }
+}

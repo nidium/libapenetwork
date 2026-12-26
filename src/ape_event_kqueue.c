@@ -19,55 +19,43 @@
 
 #ifdef USE_KQUEUE_HANDLER
 
+/*
+    kqueue tells that a socket can be written each time some of what it was
+    given left, and not only when it was full as epoll does : a turn of the
+    loop for each write, for nothing. So it's asked once, when the socket is
+    added (it's connected), then by who finds it full (events_want_write()).
+*/
+#define APE_KQUEUE_WRITE_FLAGS(evd)                                            \
+    (EV_ADD | ((evd)->type == APE_EVENT_SOCKET ? EV_ONESHOT : EV_CLEAR))
+
 static int event_kqueue_add(struct _fdevent *ev, ape_event_descriptor *evd,
                             int bitadd)
 {
-    struct kevent kev;
-    struct timespec ts;
-    int baseflag = EV_ADD | (bitadd & EVENT_LEVEL ? 0 : EV_CLEAR);
-
-    memset(&kev, 0, sizeof(kev));
-
-    ts.tv_sec  = 0;
-    ts.tv_nsec = 0;
+    struct kevent kev[2];
+    int n = 0;
 
     if (bitadd & EVENT_READ) {
-
-        EV_SET(&kev, evd->fd, EVFILT_READ, baseflag, 0, 0, evd);
-        if (kevent(ev->kq_fd, &kev, 1, NULL, 0, &ts) == -1) {
-            return -1;
-        }
-    } else {
-        EV_SET(&kev, evd->fd, EVFILT_READ, EV_DELETE, 0, 0, evd);
-        kevent(ev->kq_fd, &kev, 1, NULL, 0, NULL);
+        EV_SET(&kev[n++], evd->fd, EVFILT_READ,
+               EV_ADD | (bitadd & EVENT_LEVEL ? 0 : EV_CLEAR), 0, 0, evd);
     }
 
     if (bitadd & EVENT_WRITE) {
-        ts.tv_sec  = 0;
-        ts.tv_nsec = 0;
-
-        memset(&kev, 0, sizeof(kev));
-
-        EV_SET(&kev, evd->fd, EVFILT_WRITE, baseflag, 0, 0, evd);
-        if (kevent(ev->kq_fd, &kev, 1, NULL, 0, &ts) == -1) {
-            return -1;
-        }
-    } else {
-        EV_SET(&kev, evd->fd, EVFILT_WRITE, EV_DELETE, 0, 0, evd);
-        kevent(ev->kq_fd, &kev, 1, NULL, 0, NULL);
+        EV_SET(&kev[n++], evd->fd, EVFILT_WRITE,
+               bitadd & EVENT_LEVEL ? EV_ADD : APE_KQUEUE_WRITE_FLAGS(evd), 0,
+               0, evd);
     }
 
-    return 1;
+    return kevent(ev->kq_fd, kev, n, NULL, 0, NULL) == -1 ? -1 : 1;
 }
 
-static int event_kqueue_mod(struct _fdevent *ev, ape_event_descriptor *evd,
-                            int bitadd)
+/* Told at once if there is room again already */
+static void event_kqueue_want_write(struct _fdevent *ev,
+                                    ape_event_descriptor *evd)
 {
-    /*
-        Re-adding an existing event will modify the parameters of the original
-        event, and not result in a duplicate entry.
-    */
-    return event_kqueue_add(ev, evd, bitadd);
+    struct kevent kev;
+
+    EV_SET(&kev, evd->fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, evd);
+    kevent(ev->kq_fd, &kev, 1, NULL, 0, NULL);
 }
 
 static int event_kqueue_poll(struct _fdevent *ev, int64_t timeout_ns)
@@ -151,11 +139,12 @@ int event_kqueue_init(struct _fdevent *ev)
     ev->setsize         = event_kqueue_setsize;
     ev->revent          = event_kqueue_revent;
     ev->del             = NULL;
+    ev->mod             = NULL;
+    ev->want_write      = event_kqueue_want_write;
 
     if (event_kqueue_add_wakeup(ev) != -1) {
         ev->wakeup = event_kqueue_wakeup;
     }
-    ev->mod             = event_kqueue_mod;
 
 #ifdef DEBUG
     APE_DEBUG("libapenetwork", "[Event] Event loop started using kqueue()\n");
