@@ -381,8 +381,14 @@ static int ape_ws_process_end_message(websocket_state *websocket)
     switch (opcode) {
         case WS_CTRL_FRAME_CLOSE:
             if (websocket->close_sent) {
-                /* The answer to ours : both ends are done */
-                APE_socket_shutdown(websocket->socket);
+                /*
+                    The answer to ours : both ends are done. A server lets
+                    the client close first, as in ape_ws_close_with() : who
+                    does has the TIME_WAIT.
+                */
+                if (websocket->is_client) {
+                    APE_socket_shutdown(websocket->socket);
+                }
             } else {
                 /* Answered with the code it has, if any */
                 ape_ws_close_with(websocket, websocket->data,

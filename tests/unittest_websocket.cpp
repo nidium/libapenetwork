@@ -382,12 +382,17 @@ TEST(Websocket, Close)
         EXPECT_EQ(closed.wss.socket->states.state, APE_SOCKET_ST_ONLINE);
     }
 
-    // The answer to ours ends the connection at once
-    ws_pair closing(0);
-    ape_ws_close(&closing.wss);
-    EXPECT_EQ(closing.sent(), std::string("\x88\x00", 2));
-    closing.receive(std::string("\x88\x00", 2));
-    EXPECT_EQ(closing.wss.socket->states.state, APE_SOCKET_ST_SHUTDOWN);
+    // The answer to ours : the client closes at once, the server lets it do it first (TIME_WAIT)
+    for (int isclient = 0; isclient < 2; isclient++) {
+        ws_pair closing(isclient);
+
+        ape_ws_close(&closing.wss);
+        EXPECT_EQ(closing.sent().substr(0, 1), "\x88");
+        closing.receive(std::string("\x88\x00", 2));
+        EXPECT_EQ(closing.wss.socket->states.state,
+                  isclient ? APE_SOCKET_ST_SHUTDOWN : APE_SOCKET_ST_ONLINE);
+        EXPECT_TRUE(closing.wss.socket->delay_timer != NULL);
+    }
 }
 #endif
 
