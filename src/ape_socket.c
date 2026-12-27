@@ -980,6 +980,7 @@ int APE_socket_write(ape_socket *socket, void *data, size_t len,
 
     if (io_error) {
         APE_ERROR("libapenetwork", "[Socket] IO error (%d) : %s\n", APE_SOCKET_FD(socket), strerror(rerrno));
+        socket->states.flags |= APE_SOCKET_BROKEN;
         APE_socket_shutdown_now(socket);
         return -1;
     }
@@ -1017,7 +1018,12 @@ int APE_socket_is_online(ape_socket *socket)
     return (socket && socket->states.state == APE_SOCKET_ST_ONLINE);
 }
 
-int ape_socket_do_jobs(ape_socket *socket)
+int APE_socket_is_broken(ape_socket *socket)
+{
+    return (socket->states.flags & APE_SOCKET_BROKEN) != 0;
+}
+
+static int ape_socket_do_jobs(ape_socket *socket)
 {
     int njobsdone = 0;
 
@@ -1076,6 +1082,7 @@ int ape_socket_do_jobs(ape_socket *socket)
                                     }
                                     return 0;
                                 default:
+                                    socket->states.flags |= APE_SOCKET_BROKEN;
                                     APE_socket_shutdown_now(socket);
                                     return 0;
                             }
@@ -1113,6 +1120,7 @@ int ape_socket_do_jobs(ape_socket *socket)
                             goto rewrite;
                         } else {
                             APE_ERROR("libapenetwork", "[Socket] writev() IO error: disconnect\n");
+                            socket->states.flags |= APE_SOCKET_BROKEN;
                             APE_socket_shutdown_now(socket);
                             return -1;
                         }
@@ -1492,6 +1500,10 @@ static int ape_socket_read_piece(ape_socket *socket)
                     case SSL_ERROR_WANT_READ:
                         return -1;
                     default:
+                        if (ERR_GET_REASON(ERR_peek_error())
+                            != SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+                            socket->states.flags |= APE_SOCKET_BROKEN;
+                        }
                         return -2;
                 }
             }
@@ -1507,7 +1519,12 @@ static int ape_socket_read_piece(ape_socket *socket)
                     continue;
                 }
 
-                return err == EAGAIN ? -1 : -2;
+                if (err == EAGAIN) {
+                    return -1;
+                }
+
+                socket->states.flags |= APE_SOCKET_BROKEN;
+                return -2;
             }
         }
 
@@ -1541,7 +1558,8 @@ static void ape_socket_retry_write(ape_socket *socket)
 
 void APE_socket_pause_read(ape_socket *socket)
 {
-    if (socket) {
+    if (socket && socket->states.type != APE_SOCKET_TP_SERVER
+        && socket->states.proto != APE_SOCKET_PT_UDP) {
         socket->states.flags |= APE_SOCKET_READ_PAUSED;
     }
 }

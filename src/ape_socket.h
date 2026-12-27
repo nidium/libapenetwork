@@ -43,7 +43,9 @@ enum ape_socket_flags
 {
     APE_SOCKET_WOULD_BLOCK = (1 << 0),
     /* See APE_socket_pause_read() */
-    APE_SOCKET_READ_PAUSED = (1 << 1)
+    APE_SOCKET_READ_PAUSED = (1 << 1),
+    /* See APE_socket_is_broken() */
+    APE_SOCKET_BROKEN = (1 << 2)
 };
 
 enum ape_socket_proto
@@ -228,20 +230,26 @@ void APE_socket_uncork(ape_socket *socket);
     Can be called from |on_read|, which isn't called again until
     APE_socket_resume_read(). Neither is |on_disconnect| when the peer closes :
     the end comes after what was sent before it. It's still called when this
-    side closes, or can't write. Writing isn't changed.
+    side closes, or can't write. Writing isn't changed. Does nothing for the
+    sockets that listen.
 */
 void APE_socket_pause_read(ape_socket *socket);
 /* What waits is read from the loop, never from this call */
 void APE_socket_resume_read(ape_socket *socket);
 int APE_sendfile(ape_socket *socket, const char *file);
 int APE_socket_is_online(ape_socket *socket);
+/*
+    For |on_disconnect| : the connection was lost (a reset, a write that
+    failed), it isn't an end the peer chose. What it sent may be cut. TLS that
+    ends without its closing alert isn't told as one : some servers never send it.
+*/
+int APE_socket_is_broken(ape_socket *socket);
 
 uint16_t APE_socket_port(ape_socket *socket);
 char *APE_socket_ipv4(ape_socket *socket);
 
 int ape_socket_destroy(ape_socket *socket);
-int ape_socket_do_jobs(ape_socket *socket);
-/* The same, then |on_drain| if there were some and none is left */
+/* Writes what waits, then |on_drain| if there was some and none is left */
 void ape_socket_drain(ape_socket *socket);
 int ape_socket_accept(ape_socket *socket);
 int ape_socket_read(ape_socket *socket);

@@ -1088,3 +1088,81 @@ TEST(Socket, Drain)
     raw_close(server);
     APE_destroy(ape);
 }
+
+static void broken_closed(ape_socket *s, ape_global *ape, void *arg)
+{
+    *(int *)arg = APE_socket_is_broken(s);
+    APE_loop_stop();
+}
+
+// A connection that was lost isn't an end the peer chose
+TEST(Socket, Broken)
+{
+    auto server = raw_socket(SOCK_STREAM, 27362);
+
+    for (int reset = 0; reset < 2; reset++) {
+        ape_global *ape = APE_init();
+        int broken      = -1;
+
+        ape_socket *client              = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
+        client->callbacks.on_disconnect = broken_closed;
+        client->callbacks.arg           = &broken;
+        ASSERT_NE(APE_socket_connect(client, 27362, "127.0.0.1", 0), -1);
+
+        auto accepted = accept(server, NULL, NULL);
+
+        if (reset) {
+            /* Closed with a reset */
+            struct linger linger = { 1, 0 };
+
+            setsockopt(accepted, SOL_SOCKET, SO_LINGER, (const char *)&linger,
+                       sizeof(linger));
+        }
+
+        std::thread closer([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            raw_close(accepted);
+        });
+
+        APE_timer_create(ape, 2000, cork_stop, NULL);
+        ape_running = 1;
+        APE_loop_run(ape);
+        closer.join();
+
+        EXPECT_EQ(broken, reset);
+        APE_destroy(ape);
+    }
+
+    raw_close(server);
+}
+
+static void listen_closed(ape_socket *s, ape_global *ape, void *arg)
+{
+    *(bool *)arg = true;
+}
+
+// Nothing to read : resumed, it was taken for a connection that ended
+TEST(Socket, PauseAListeningSocket)
+{
+    ape_global *ape = APE_init();
+    bool closed     = false;
+
+    ape_socket *server              = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
+    server->callbacks.on_disconnect = listen_closed;
+    server->callbacks.arg           = &closed;
+    ASSERT_NE(APE_socket_listen(server, 27363, "127.0.0.1", 0, 0), -1);
+
+    APE_socket_pause_read(server);
+    APE_socket_resume_read(server);
+
+    APE_timer_create(ape, 50, cork_stop, NULL);
+    ape_running = 1;
+    APE_loop_run(ape);
+
+    EXPECT_FALSE(closed);
+    EXPECT_TRUE(APE_socket_is_online(server));
+
+    server->callbacks.on_disconnect = NULL;
+    APE_socket_shutdown_now(server);
+    APE_destroy(ape);
+}
