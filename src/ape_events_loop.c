@@ -146,19 +146,7 @@ static void ape_loop_dispatch_socket(ape_global *ape,
             if (cursocket->states.state == APE_SOCKET_ST_ONLINE
                 && !(cursocket->states.flags & APE_SOCKET_WOULD_BLOCK)) {
 
-                /*
-                    Execute the jobs list.
-                    If the job list is done (returns 1), call
-                   drain callback.
-                */
-                // APE_DEBUG("libapenetwork", "[Loop] Do job...%d\n",
-                // (cursocket->states.events_flags &
-                // EVENT_WRITE));
-                if (ape_socket_do_jobs(cursocket) == 1
-                    && cursocket->callbacks.on_drain != NULL) {
-                    cursocket->callbacks.on_drain(cursocket, ape,
-                                                  cursocket->callbacks.arg);
-                }
+                ape_socket_drain(cursocket);
 
             } else if (cursocket->states.state == APE_SOCKET_ST_PROGRESS) {
                 int ret;
@@ -227,7 +215,7 @@ int APE_loop_run_sockets(ape_global *ape,
         }
 
         fds[n].fd      = socket->s.fd;
-        fds[n].events  = POLLIN;
+        fds[n].events  = socket->states.flags & APE_SOCKET_READ_PAUSED ? 0 : POLLIN;
         fds[n].revents = 0;
 
         /* Writable only matters when something waits to be written, or to
@@ -236,6 +224,12 @@ int APE_loop_run_sockets(ape_global *ape,
             && ((socket->states.flags & APE_SOCKET_WOULD_BLOCK)
                 || socket->states.state == APE_SOCKET_ST_PROGRESS)) {
             fds[n].events |= POLLOUT;
+        }
+
+        /* Paused, and nothing to write : an end it can't be told would be
+           found again each time */
+        if (fds[n].events == 0) {
+            continue;
         }
 
         polled[n++] = socket;

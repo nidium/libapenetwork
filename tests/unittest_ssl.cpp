@@ -162,6 +162,29 @@ public:
         raw_close(fd);
     }
 
+    /* Sends |size| bytes to one client, then closes */
+    void send(size_t size)
+    {
+        int fd   = (int)accept(m_Listen, NULL, NULL);
+        SSL *ssl = SSL_new(m_Ctx);
+        std::vector<uint8_t> data(251 * 16);
+        size_t sent = 0;
+
+        for (size_t i = 0; i < data.size(); i++) {
+            data[i] = (uint8_t)(i % 251);
+        }
+
+        SSL_set_fd(ssl, fd);
+        if (SSL_accept(ssl) == 1) {
+            while (sent < size && SSL_write(ssl, data.data(), (int)data.size()) > 0) {
+                sent += data.size();
+            }
+            SSL_shutdown(ssl);
+        }
+        SSL_free(ssl);
+        raw_close(fd);
+    }
+
     int resumed     = 0;
     size_t received = 0;
     bool ordered    = true;
@@ -286,14 +309,14 @@ static void tls_run(uint16_t port, int version, bool serverfirst)
 
 TEST(SSL, ResumedWhenTheServerCloses)
 {
-    tls_run(47351, TLS1_2_VERSION, true);
-    tls_run(47352, TLS1_3_VERSION, true);
+    tls_run(27351, TLS1_2_VERSION, true);
+    tls_run(27352, TLS1_3_VERSION, true);
 }
 
 TEST(SSL, ResumedWhenTheClientCloses)
 {
-    tls_run(47353, TLS1_2_VERSION, false);
-    tls_run(47354, TLS1_3_VERSION, false);
+    tls_run(27353, TLS1_2_VERSION, false);
+    tls_run(27354, TLS1_3_VERSION, false);
 }
 
 static const size_t tls_upload_size = 16 * 1024 * 1024;
@@ -318,11 +341,11 @@ static void tls_upload(ape_socket *s, const uint8_t *data, size_t len,
 // More than the socket takes : the rest leaves as it has room again
 TEST(SSL, Upload)
 {
-    tls_server server(47357, TLS1_3_VERSION);
+    tls_server server(27357, TLS1_3_VERSION);
     struct tls_test t;
 
     t.ape  = APE_init();
-    t.port = 47357;
+    t.port = 27357;
     t.left = 1;
 
     std::thread thread([&] { server.receive(); });
@@ -346,4 +369,89 @@ TEST(SSL, Upload)
     EXPECT_TRUE(server.ordered);
 
     APE_destroy(t.ape);
+}
+
+struct tls_pause {
+    ape_socket *socket;
+    size_t received;
+    bool ordered;
+    bool paused;
+    int late;
+    bool closed;
+};
+
+static int tls_resume(void *arg)
+{
+    struct tls_pause *t = (struct tls_pause *)arg;
+
+    t->paused = false;
+    APE_socket_resume_read(t->socket);
+
+    return 0;
+}
+
+static void tls_pause_read(ape_socket *s, const uint8_t *data, size_t len,
+                           ape_global *ape, void *arg)
+{
+    struct tls_pause *t = (struct tls_pause *)arg;
+
+    t->late += t->paused;
+    for (size_t i = 0; i < len; i++) {
+        t->ordered = t->ordered && data[i] == (uint8_t)((t->received + i) % 251);
+    }
+    t->received += len;
+    t->paused = true;
+    APE_socket_pause_read(s);
+    APE_timer_create(ape, 2, tls_resume, t);
+}
+
+static void tls_pause_closed(ape_socket *s, ape_global *ape, void *arg)
+{
+    struct tls_pause *t = (struct tls_pause *)arg;
+
+    t->late += t->paused;
+    t->closed = true;
+    APE_loop_stop();
+}
+
+static int tls_pause_timeout(void *arg)
+{
+    APE_loop_stop();
+
+    return 0;
+}
+
+// What OpenSSL decrypted before the pause has no event of its own
+TEST(SSL, PauseRead)
+{
+    const size_t size = 251 * 16 * 2000;
+    tls_server server(27361, TLS1_3_VERSION);
+    struct tls_pause t = { NULL, 0, true, false, 0, false };
+    ape_global *ape    = APE_init();
+
+    std::thread thread([&] { server.send(size); });
+
+    ape_socket *s              = APE_socket_new(APE_SOCKET_PT_SSL, 0, ape);
+    s->callbacks.on_read       = tls_pause_read;
+    s->callbacks.on_disconnect = tls_pause_closed;
+    s->callbacks.arg           = &t;
+    t.socket                   = s;
+    ASSERT_NE(APE_socket_connect(s, 27361, "localhost", 0), -1);
+
+    APE_timer_create(ape, 10000, tls_pause_timeout, NULL);
+    ape_running = 1;
+    APE_loop_run(ape);
+
+    EXPECT_TRUE(t.closed);
+    if (!t.closed) {
+        thread.detach();
+        FAIL();
+    }
+    thread.join();
+
+    EXPECT_EQ(t.received, size);
+    EXPECT_TRUE(t.ordered);
+    EXPECT_EQ(t.late, 0);
+
+    APE_destroy(ape);
 }

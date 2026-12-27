@@ -1195,6 +1195,22 @@ int ape_socket_do_jobs(ape_socket *socket)
     return njobsdone;
 }
 
+void ape_socket_drain(ape_socket *socket)
+{
+    if (!(socket->jobs.head->flags & APE_SOCKET_JOB_ACTIVE)) {
+        return;
+    }
+
+    ape_socket_do_jobs(socket);
+
+    /* The last job can be to close it */
+    if (socket->states.state == APE_SOCKET_ST_ONLINE
+        && !(socket->jobs.head->flags & APE_SOCKET_JOB_ACTIVE)
+        && socket->callbacks.on_drain != NULL) {
+        socket->callbacks.on_drain(socket, socket->ape, socket->callbacks.arg);
+    }
+}
+
 static int ape_socket_queue_data(ape_socket *socket, unsigned char *data,
                                  size_t len, size_t offset,
                                  ape_socket_data_autorelease data_type)
@@ -1520,8 +1536,32 @@ static void ape_socket_retry_write(ape_socket *socket)
     socket->SSL.need_write = 0;
     socket->states.flags &= ~APE_SOCKET_WOULD_BLOCK;
 
-    if (ape_socket_do_jobs(socket) == 1 && socket->callbacks.on_drain != NULL) {
-        socket->callbacks.on_drain(socket, socket->ape, socket->callbacks.arg);
+    ape_socket_drain(socket);
+}
+
+void APE_socket_pause_read(ape_socket *socket)
+{
+    if (socket) {
+        socket->states.flags |= APE_SOCKET_READ_PAUSED;
+    }
+}
+
+void APE_socket_resume_read(ape_socket *socket)
+{
+    if (!socket || !(socket->states.flags & APE_SOCKET_READ_PAUSED)) {
+        return;
+    }
+
+    socket->states.flags &= ~APE_SOCKET_READ_PAUSED;
+
+    /*
+        What came meanwhile was told already, and won't be again (or OpenSSL
+        has it) : it's read without waiting for an event
+    */
+    if (socket->states.state == APE_SOCKET_ST_ONLINE
+        && socket->read_timer == NULL) {
+        socket->read_timer = APE_timer_create(socket->ape, 0,
+                                              ape_socket_read_more, socket);
     }
 }
 
@@ -1537,7 +1577,8 @@ int ape_socket_read(ape_socket *socket)
 
     ape_socket_retry_write(socket);
 
-    if (socket->states.state != APE_SOCKET_ST_ONLINE) {
+    if (socket->states.state != APE_SOCKET_ST_ONLINE
+        || (socket->states.flags & APE_SOCKET_READ_PAUSED)) {
         return 0;
     }
 
@@ -1561,7 +1602,13 @@ int ape_socket_read(ape_socket *socket)
         if (socket->states.state != APE_SOCKET_ST_ONLINE) {
             return 0;
         }
-    } while (more == 1 && total < APE_SOCKET_READ_TURN_MAX);
+    } while (more == 1 && total < APE_SOCKET_READ_TURN_MAX
+             && !(socket->states.flags & APE_SOCKET_READ_PAUSED));
+
+    if (more != -1 && (socket->states.flags & APE_SOCKET_READ_PAUSED)) {
+        /* The rest, or the end, is found again by the read that resumes */
+        return 0;
+    }
 
     if (more == 1) {
         /* What is left was told already, and won't be again */

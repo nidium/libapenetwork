@@ -41,7 +41,9 @@
 
 enum ape_socket_flags
 {
-    APE_SOCKET_WOULD_BLOCK = (1 << 0)
+    APE_SOCKET_WOULD_BLOCK = (1 << 0),
+    /* See APE_socket_pause_read() */
+    APE_SOCKET_READ_PAUSED = (1 << 1)
 };
 
 enum ape_socket_proto
@@ -91,6 +93,8 @@ typedef struct
                        size_t len,
                        struct sockaddr_in *addr,
                        void *arg);
+    /* What had to wait to be written was all given to the system : each time
+       nothing waits anymore, however many writes and files it was */
     void (*on_drain)(ape_socket *, ape_global *, void *arg);
     void *arg;
 } ape_socket_callbacks;
@@ -218,6 +222,17 @@ int APE_socket_write(ape_socket *socket,
 */
 void APE_socket_cork(ape_socket *socket);
 void APE_socket_uncork(ape_socket *socket);
+/*
+    Stop reading (TCP, TLS and Unix sockets), for who can't take more for now :
+    what comes waits in the system, whose buffer once full makes the peer wait.
+    Can be called from |on_read|, which isn't called again until
+    APE_socket_resume_read(). Neither is |on_disconnect| when the peer closes :
+    the end comes after what was sent before it. It's still called when this
+    side closes, or can't write. Writing isn't changed.
+*/
+void APE_socket_pause_read(ape_socket *socket);
+/* What waits is read from the loop, never from this call */
+void APE_socket_resume_read(ape_socket *socket);
 int APE_sendfile(ape_socket *socket, const char *file);
 int APE_socket_is_online(ape_socket *socket);
 
@@ -226,6 +241,8 @@ char *APE_socket_ipv4(ape_socket *socket);
 
 int ape_socket_destroy(ape_socket *socket);
 int ape_socket_do_jobs(ape_socket *socket);
+/* The same, then |on_drain| if there were some and none is left */
+void ape_socket_drain(ape_socket *socket);
 int ape_socket_accept(ape_socket *socket);
 int ape_socket_read(ape_socket *socket);
 int ape_socket_read_udp(ape_socket *socket);

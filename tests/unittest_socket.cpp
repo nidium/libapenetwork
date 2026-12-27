@@ -53,7 +53,9 @@ TEST(Socket, Simple)
 
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <thread>
 #include <string>
 #include <vector>
@@ -169,7 +171,7 @@ TEST(Socket, Cork)
     t.expected = 10;
     t.nodelay  = 0;
 
-    cork_run(&t, 47311);
+    cork_run(&t, 27311);
 
     EXPECT_NE(t.nodelay, 0);
     EXPECT_EQ(t.all, "5\r\nhello\r\n");
@@ -184,7 +186,7 @@ TEST(Socket, CorkBigData)
     t.expected = 300002;
     t.nodelay  = 0;
 
-    cork_run(&t, 47312);
+    cork_run(&t, 27312);
 
     ASSERT_EQ(t.all.size(), 300002u);
     EXPECT_EQ(t.all[0], '<');
@@ -236,22 +238,22 @@ TEST(Socket, ListenThatFailsClosesItsDescriptorOnce)
     ape_global *g_ape    = APE_init();
 
     ape_socket *first = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
-    ASSERT_NE(APE_socket_listen(first, 47341, "127.0.0.1", 0, 0), -1);
+    ASSERT_NE(APE_socket_listen(first, 27341, "127.0.0.1", 0, 0), -1);
 
     ape_socket *failed = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
-    ASSERT_EQ(APE_socket_listen(failed, 47341, "127.0.0.1", 0, 0), -1);
+    ASSERT_EQ(APE_socket_listen(failed, 27341, "127.0.0.1", 0, 0), -1);
 
     ape_socket *server            = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
     server->callbacks.on_connect = listen_accepted;
     server->callbacks.arg        = &t;
-    ASSERT_NE(APE_socket_listen(server, 47342, "127.0.0.1", 0, 0), -1);
+    ASSERT_NE(APE_socket_listen(server, 27342, "127.0.0.1", 0, 0), -1);
 
     APE_socket_shutdown_now(failed);
 
     ape_socket *client               = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
     client->callbacks.on_disconnect = listen_disconnected;
     client->callbacks.arg           = &t;
-    ASSERT_NE(APE_socket_connect(client, 47342, "127.0.0.1", 0), -1);
+    ASSERT_NE(APE_socket_connect(client, 27342, "127.0.0.1", 0), -1);
 
     APE_timer_create(g_ape, 5000, cork_stop, NULL);
 
@@ -326,20 +328,20 @@ TEST(Socket, RunSockets)
     server->callbacks.on_connect = run_sockets_accept;
     server->callbacks.on_read    = run_sockets_read;
     server->callbacks.arg        = &t;
-    ASSERT_NE(APE_socket_listen(server, 47321, "127.0.0.1", 0, 1), -1);
+    ASSERT_NE(APE_socket_listen(server, 27321, "127.0.0.1", 0, 1), -1);
 
     other = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
-    ASSERT_NE(APE_socket_listen(other, 47322, "127.0.0.1", 0, 1), -1);
+    ASSERT_NE(APE_socket_listen(other, 27322, "127.0.0.1", 0, 1), -1);
 
     client = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
     client->callbacks.on_connected = run_sockets_connected;
     client->callbacks.arg          = &t;
-    ASSERT_NE(APE_socket_connect(client, 47321, "127.0.0.1", 0), -1);
+    ASSERT_NE(APE_socket_connect(client, 27321, "127.0.0.1", 0), -1);
 
     otherclient = APE_socket_new(APE_SOCKET_PT_TCP, 0, g_ape);
     otherclient->callbacks.on_connected = run_sockets_other_connected;
     otherclient->callbacks.arg          = &t;
-    ASSERT_NE(APE_socket_connect(otherclient, 47322, "127.0.0.1", 0), -1);
+    ASSERT_NE(APE_socket_connect(otherclient, 27322, "127.0.0.1", 0), -1);
 
     APE_timer_create(g_ape, 1, run_sockets_timer, &t);
 
@@ -454,7 +456,7 @@ static void churn_connect(struct churn_test *t, ape_global *ape)
     client->callbacks.on_read       = churn_client_read;
     client->callbacks.on_disconnect = churn_client_closed;
     client->callbacks.arg           = t;
-    ASSERT_NE(APE_socket_connect(client, 47343, "127.0.0.1", 0), -1);
+    ASSERT_NE(APE_socket_connect(client, 27343, "127.0.0.1", 0), -1);
 }
 
 /*
@@ -474,7 +476,7 @@ TEST(Socket, ConnectionsThatComeAndGo)
     t.server->callbacks.on_connect = churn_accept;
     t.server->callbacks.on_read    = churn_server_read;
     t.server->callbacks.arg        = &t;
-    ASSERT_NE(APE_socket_listen(t.server, 47343, "127.0.0.1", 0, 0), -1);
+    ASSERT_NE(APE_socket_listen(t.server, 27343, "127.0.0.1", 0, 0), -1);
 
     for (int i = 0; i < 20; i++) {
         churn_connect(&t, ape);
@@ -513,7 +515,7 @@ TEST(Socket, RefusedConnection)
     client->callbacks.on_connected  = refused_connected;
     client->callbacks.on_disconnect = refused_closed;
     client->callbacks.arg           = &state;
-    ASSERT_NE(APE_socket_connect(client, 47344, "127.0.0.1", 0), -1);
+    ASSERT_NE(APE_socket_connect(client, 27344, "127.0.0.1", 0), -1);
 
     APE_timer_create(ape, 5000, cork_stop, NULL);
     ape_running = 1;
@@ -543,13 +545,13 @@ TEST(Socket, DataBeforeAccept)
     ape_socket *server        = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
     server->callbacks.on_read = early_read;
     server->callbacks.arg     = &received;
-    ASSERT_NE(APE_socket_listen(server, 47345, "127.0.0.1", 0, 0), -1);
+    ASSERT_NE(APE_socket_listen(server, 27345, "127.0.0.1", 0, 0), -1);
 
     // The loop doesn't run : the system accepts the connection and keeps the data
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
-    addr.sin_port        = htons(47345);
+    addr.sin_port        = htons(27345);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     auto fd              = socket(AF_INET, SOCK_STREAM, 0);
     ASSERT_EQ(connect(fd, (struct sockaddr *)&addr, sizeof(addr)), 0);
@@ -572,7 +574,6 @@ TEST(Socket, DataBeforeAccept)
 #ifdef _WIN32
 #define raw_close(fd) closesocket(fd)
 #else
-#include <filesystem>
 #include <unistd.h>
 #define raw_close(fd) close(fd)
 #endif
@@ -591,9 +592,11 @@ static auto raw_socket(int type, uint16_t port)
     addr.sin_family      = AF_INET;
     addr.sin_port        = htons(port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    EXPECT_EQ(bind(fd, (struct sockaddr *)&addr, sizeof(addr)), 0);
+    bool bound = bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0;
+    EXPECT_TRUE(bound);
 
-    if (type == SOCK_STREAM) {
+    // Listening without a port, accept() would wait for ever
+    if (bound && type == SOCK_STREAM) {
         EXPECT_EQ(listen(fd, 5), 0);
     }
 
@@ -605,12 +608,12 @@ TEST(Socket, ServerThatSpeaksFirst)
 {
     ape_global *ape = APE_init();
     std::string received;
-    auto server = raw_socket(SOCK_STREAM, 47346);
+    auto server = raw_socket(SOCK_STREAM, 27346);
 
     ape_socket *client        = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
     client->callbacks.on_read = early_read;
     client->callbacks.arg     = &received;
-    ASSERT_NE(APE_socket_connect(client, 47346, "127.0.0.1", 0), -1);
+    ASSERT_NE(APE_socket_connect(client, 27346, "127.0.0.1", 0), -1);
 
     auto accepted = accept(server, NULL, NULL);
     ASSERT_EQ(send(accepted, "hello", 5, 0), 5);
@@ -633,12 +636,12 @@ TEST(Socket, LocalPortTaken)
 {
     ape_global *ape = APE_init();
     int state       = 0;
-    auto server     = raw_socket(SOCK_STREAM, 47347);
+    auto server     = raw_socket(SOCK_STREAM, 27347);
 
     ape_socket *client              = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
     client->callbacks.on_disconnect = refused_closed;
     client->callbacks.arg           = &state;
-    EXPECT_EQ(APE_socket_connect(client, 47347, "127.0.0.1", 47347), -1);
+    EXPECT_EQ(APE_socket_connect(client, 27347, "127.0.0.1", 27347), -1);
     EXPECT_EQ(state, 2);
 
     raw_close(server);
@@ -659,12 +662,12 @@ static void udp_connected(ape_socket *s, ape_global *ape, void *arg)
 TEST(Socket, CorkedDatagrams)
 {
     ape_global *ape = APE_init();
-    auto receiver   = raw_socket(SOCK_DGRAM, 47348);
+    auto receiver   = raw_socket(SOCK_DGRAM, 27348);
     char data[64];
 
     ape_socket *client             = APE_socket_new(APE_SOCKET_PT_UDP, 0, ape);
     client->callbacks.on_connected = udp_connected;
-    ASSERT_NE(APE_socket_connect(client, 47348, "127.0.0.1", 0), -1);
+    ASSERT_NE(APE_socket_connect(client, 27348, "127.0.0.1", 0), -1);
 
     APE_timer_create(ape, 1000, cork_stop, NULL);
     ape_running = 1;
@@ -760,12 +763,12 @@ TEST(Socket, WritesDontWakeTheLoop)
 {
     ape_global *ape     = APE_init();
     struct turns_test t = { 0, 0, NULL };
-    auto server         = raw_socket(SOCK_STREAM, 47355);
+    auto server         = raw_socket(SOCK_STREAM, 27355);
 
     ape_socket *client             = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
     client->callbacks.on_connected = turns_connected;
     client->callbacks.arg          = &t;
-    ASSERT_NE(APE_socket_connect(client, 47355, "127.0.0.1", 0), -1);
+    ASSERT_NE(APE_socket_connect(client, 27355, "127.0.0.1", 0), -1);
 
     ape->turn.begin = turns_begin;
     ape->turn.arg   = &t;
@@ -818,13 +821,13 @@ TEST(Socket, ReadByPieces)
     const size_t total  = 40 * 1024 * 1024 + 7;
     ape_global *ape     = APE_init();
     struct flood_test t = { 0, 0, 0, 0, true };
-    auto server         = raw_socket(SOCK_STREAM, 47356);
+    auto server         = raw_socket(SOCK_STREAM, 27356);
 
     ape_socket *client              = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
     client->callbacks.on_read       = flood_read;
     client->callbacks.on_disconnect = flood_closed;
     client->callbacks.arg           = &t;
-    ASSERT_NE(APE_socket_connect(client, 47356, "127.0.0.1", 0), -1);
+    ASSERT_NE(APE_socket_connect(client, 27356, "127.0.0.1", 0), -1);
 
     std::thread sender([&] {
         auto fd = accept(server, NULL, NULL);
@@ -860,6 +863,228 @@ TEST(Socket, ReadByPieces)
     // An event and the timer that goes on can be in the same turn
     EXPECT_LE(t.most_in_turn, 3u * 1024 * 1024);
 
+    raw_close(server);
+    APE_destroy(ape);
+}
+
+struct pause_test {
+    ape_socket *socket;
+    std::string received;
+    int reads;
+    /* Told something while it was paused */
+    int late;
+    bool paused;
+    bool closed;
+};
+
+static int pause_resume(void *arg)
+{
+    struct pause_test *t = (struct pause_test *)arg;
+
+    t->paused = false;
+    APE_socket_resume_read(t->socket);
+
+    return 0;
+}
+
+/* Takes a piece, then nothing for some time */
+static void pause_read(ape_socket *s, const uint8_t *data, size_t len,
+                       ape_global *ape, void *arg)
+{
+    struct pause_test *t = (struct pause_test *)arg;
+
+    t->late += t->paused;
+    t->received.append((const char *)data, len);
+    t->paused = true;
+    APE_socket_pause_read(s);
+    /* Long enough the first time for the peer to fill what the system keeps */
+    APE_timer_create(ape, t->reads++ == 0 ? 200 : 1, pause_resume, t);
+}
+
+static void pause_closed(ape_socket *s, ape_global *ape, void *arg)
+{
+    struct pause_test *t = (struct pause_test *)arg;
+
+    t->late += t->paused;
+    t->closed = true;
+    APE_loop_stop();
+}
+
+// Nothing is told to who paused, the peer has to wait, and all of it comes, then the end
+TEST(Socket, PauseRead)
+{
+    const size_t total  = 32 * 1024 * 1024 + 7;
+    ape_global *ape     = APE_init();
+    struct pause_test t = { NULL, "", 0, 0, false, false };
+    auto server         = raw_socket(SOCK_STREAM, 27358);
+    std::atomic<size_t> sent(0);
+    std::string data(total, 0);
+
+    for (size_t i = 0; i < total; i++) {
+        data[i] = (char)(i % 251);
+    }
+
+    ape_socket *client              = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
+    client->callbacks.on_read       = pause_read;
+    client->callbacks.on_disconnect = pause_closed;
+    client->callbacks.arg           = &t;
+    t.socket                        = client;
+    ASSERT_NE(APE_socket_connect(client, 27358, "127.0.0.1", 0), -1);
+
+    size_t sentPaused = 0;
+    std::thread sender([&] {
+        auto fd = accept(server, NULL, NULL);
+
+        while (sent < total) {
+            auto n = send(fd, data.data() + sent,
+                          (int)std::min<size_t>(65536, total - sent), 0);
+            if (n <= 0) {
+                break;
+            }
+            sent += n;
+        }
+        raw_close(fd);
+    });
+    std::thread watcher([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        sentPaused = sent;
+    });
+
+    APE_timer_create(ape, 20000, cork_stop, NULL);
+    ape_running = 1;
+    APE_loop_run(ape);
+
+    watcher.join();
+    EXPECT_TRUE(t.closed);
+    if (!t.closed) {
+        sender.detach();
+        FAIL();
+    }
+    sender.join();
+
+    EXPECT_EQ(t.late, 0);
+    EXPECT_LT(sentPaused, total);
+    EXPECT_TRUE(t.received == data);
+
+    raw_close(server);
+    APE_destroy(ape);
+}
+
+// What was sent, and the end, wait for who paused before they came
+TEST(Socket, PausedBeforeTheEnd)
+{
+    ape_global *ape     = APE_init();
+    struct pause_test t = { NULL, "", 0, 0, true, false };
+    auto server         = raw_socket(SOCK_STREAM, 27359);
+
+    ape_socket *client              = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
+    client->callbacks.on_read       = pause_read;
+    client->callbacks.on_disconnect = pause_closed;
+    client->callbacks.arg           = &t;
+    t.socket                        = client;
+    ASSERT_NE(APE_socket_connect(client, 27359, "127.0.0.1", 0), -1);
+    APE_socket_pause_read(client);
+
+    auto accepted = accept(server, NULL, NULL);
+    ASSERT_EQ(send(accepted, "bye", 3, 0), 3);
+    raw_close(accepted);
+
+    APE_timer_create(ape, 50, pause_resume, &t);
+    APE_timer_create(ape, 2000, cork_stop, NULL);
+    ape_running = 1;
+    APE_loop_run(ape);
+
+    EXPECT_EQ(t.late, 0);
+    EXPECT_EQ(t.received, "bye");
+    EXPECT_TRUE(t.closed);
+
+    raw_close(server);
+    APE_destroy(ape);
+}
+
+struct drain_test {
+    std::string file;
+    size_t written;
+    int drained;
+    size_t waiting;
+};
+
+static void drain_connected(ape_socket *s, ape_global *ape, void *arg)
+{
+    struct drain_test *t = (struct drain_test *)arg;
+    std::string data(1024 * 1024, 'a');
+
+    /* Data, then a file and data that end in the same turn as it : three jobs */
+    while (s->current_buffer_memory_bytes == 0) {
+        APE_socket_write(s, (void *)data.data(), data.size(), APE_DATA_COPY);
+        t->written += data.size();
+    }
+    APE_sendfile(s, t->file.c_str());
+    APE_socket_write(s, (void *)"end", 3, APE_DATA_COPY);
+    t->written += 4 + 3;
+}
+
+static void drain_done(ape_socket *s, ape_global *ape, void *arg)
+{
+    struct drain_test *t = (struct drain_test *)arg;
+
+    t->drained++;
+    t->waiting = s->current_buffer_memory_bytes;
+    APE_socket_shutdown(s);
+}
+
+// Told once nothing waits, also when it was several jobs
+TEST(Socket, Drain)
+{
+    ape_global *ape     = APE_init();
+    struct drain_test t = { "", 0, 0, 1 };
+    auto server         = raw_socket(SOCK_STREAM, 27360);
+
+    t.file = (std::filesystem::temp_directory_path() / "ape_drain_test").string();
+    FILE *f = fopen(t.file.c_str(), "wb");
+    ASSERT_TRUE(f != NULL);
+    fwrite("file", 1, 4, f);
+    fclose(f);
+
+    ape_socket *client              = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
+    client->callbacks.on_connected  = drain_connected;
+    client->callbacks.on_drain      = drain_done;
+    client->callbacks.on_disconnect = flood_closed;
+    client->callbacks.arg           = &t;
+    ASSERT_NE(APE_socket_connect(client, 27360, "127.0.0.1", 0), -1);
+
+    size_t received = 0;
+    std::thread reader([&] {
+        auto fd = accept(server, NULL, NULL);
+        std::vector<char> data(65536);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        for (;;) {
+            auto n = recv(fd, data.data(), (int)data.size(), 0);
+            if (n <= 0) {
+                break;
+            }
+            received += n;
+        }
+        raw_close(fd);
+    });
+
+    APE_timer_create(ape, 5000, cork_stop, NULL);
+    ape_running = 1;
+    APE_loop_run(ape);
+    /* Closes what is left, or the thread would wait for it */
+    APE_timers_destroy_all(ape);
+    if (t.drained == 0) {
+        reader.detach();
+        FAIL();
+    }
+    reader.join();
+
+    EXPECT_EQ(t.drained, 1);
+    EXPECT_EQ(t.waiting, 0u);
+    EXPECT_EQ(received, t.written);
+
+    std::filesystem::remove(t.file);
     raw_close(server);
     APE_destroy(ape);
 }
