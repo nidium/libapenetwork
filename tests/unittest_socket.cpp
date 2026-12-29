@@ -390,6 +390,7 @@ struct churn_test
 {
     ape_socket *server;
     int toConnect;
+    int toClose;
     int accepted;
     int closed;
     int echoed;
@@ -442,7 +443,7 @@ static void churn_client_closed(ape_socket *s, ape_global *ape, void *arg)
 
     if (t->toConnect > 0) {
         churn_connect(t, ape);
-    } else if (t->closed == t->accepted) {
+    } else if (t->closed == t->toClose) {
         APE_loop_stop();
     }
 }
@@ -469,7 +470,7 @@ TEST(Socket, ConnectionsThatComeAndGo)
     ape_global *ape  = APE_init();
     struct churn_test t;
 
-    t.toConnect = count;
+    t.toConnect = t.toClose = count;
     t.accepted = t.closed = t.echoed = 0;
 
     t.server                       = APE_socket_new(APE_SOCKET_PT_TCP, 0, ape);
