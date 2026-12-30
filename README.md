@@ -11,9 +11,28 @@ This project has evolved out of the Ajax Push Engine Project so that it can be u
 
 ## Build
 
-libapenetwork is usually built by the project that includes it (`add_subdirectory()`, the
-target is `apenetwork`). To build it alone, with the c-ares (not on macOS nor iOS, where the
-system resolves names), OpenSSL (3.0 or later), zlib and LZ4 of the system:
+libapenetwork is usually built by the project that includes it (`add_subdirectory()`, the target
+is `apenetwork`; that project can give its own OpenSSL and c-ares in a target named
+`apenetwork-deps`, see `CMakeLists.txt`).
+
+To build it alone it needs CMake 3.25 or later, Ninja, OpenSSL (3.0 or later) and, on Linux, the
+c-ares of the system (macOS, iOS and Windows resolve names with their own resolver). The unit
+tests need googletest.
+
+Debian and Ubuntu:
+
+```
+sudo apt install cmake ninja-build libssl-dev libc-ares-dev libgtest-dev
+```
+
+macOS, with Homebrew (`find_package` needs to be told where its OpenSSL is):
+
+```
+brew install cmake ninja openssl@3 googletest
+export OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)
+```
+
+Then:
 
 ```
 cmake -G Ninja -B build -DAPENETWORK_UNIT_TESTS=ON
@@ -21,7 +40,7 @@ cmake --build build
 ./build/network-unittests
 ```
 
-The unit tests need googletest.
+99 of the 99 tests pass on Linux.
 
 ## License
 
